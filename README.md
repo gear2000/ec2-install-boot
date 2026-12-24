@@ -106,7 +106,7 @@ ec2-install-boot instance delete-rc-local i-0abc123
 ```
 task build   # writes out/vmlinuz, out/initrd.img, out/disk.raw and out/ec2-install-boot
 task test    # runs the unit tests, then installs and boots in QEMU with fakes of the metadata service, S3 and a registry
-             # It also installs the published Rocky and Ubuntu boot images from Docker Hub, and converts between them
+             # It also installs the published Rocky 9, Rocky 10 and Ubuntu boot images from Docker Hub, and converts between them
 ```
 
 The GitHub Action does both, and on `main` it pushes the OCI image.

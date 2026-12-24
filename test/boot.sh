@@ -1,13 +1,12 @@
 #!/bin/bash
 # Boots disk.raw in QEMU with an empty disk 1, next to a fake metadata service, S3 and registry.
-# Cases 7 and 8 install the published Rocky and Ubuntu boot images, which the instance pulls from
-# Docker Hub itself, and then convert the same disks to the other one.
+# Cases 7 and 8 install the published Rocky 9, Ubuntu and Rocky 10 boot images one after the other
+# on the same disks, 7 by kexec and 8 by reboot. The instance pulls them from Docker Hub itself.
 #   usage: test/boot.sh          all cases, JOBS at a time (default 2, each takes 2 GB of RAM)
 #          test/boot.sh <case>   one case, with the fakes already running
 # Each case is one instance: i-1 talks to port 9001, i-2 to port 9002, and so on.
 set -euo pipefail
 s3=/tmp/s3
-published() { printf 'IMAGE=docker.io/config0/ec2-boot-image-%s:latest\nTRANSITION=%s\n' "$1" "$2"; }
 
 if [ $# = 0 ]; then
   image() { printf 'IMAGE=10.0.2.2:9001/%s\n' "$1"; }  # 10.0.2.2 is the host, as seen by the guest
@@ -16,9 +15,7 @@ if [ $# = 0 ]; then
   image target > $s3/definitions/web/definition.env
   { image target; echo TRANSITION=reboot; } > $s3/instances/i-2/definition.env
   image empty > $s3/instances/i-5/definition.env
-  published rocky kexec > $s3/instances/i-7/definition.env
-  published ubuntu reboot > $s3/instances/i-8/definition.env
-  touch $s3/instances/i-{1,2,4,5,6,7,8}/install
+  touch $s3/instances/i-{1,2,4,5,6}/install
   printf '#!/bin/sh\necho "RC.LOCAL FROM S3 RAN AS $(id -un)"\n' > $s3/instances/i-4/rc.local
 
   fake $s3 /target.tar > /tmp/fake.out 2> /tmp/fake.log &
@@ -26,7 +23,7 @@ if [ $# = 0 ]; then
     kill -0 $! || { cat /tmp/fake.log; exit 1; }
     sleep 0.2
   done
-  printf '%s\n' 1-kexec 2-reboot 3-nothing 4-rc-local 5-not-bootable 6-which-disk 7-rocky-to-ubuntu 8-ubuntu-to-rocky |
+  printf '%s\n' 1-kexec 2-reboot 3-nothing 4-rc-local 5-not-bootable 6-which-disk 7-convert-by-kexec 8-convert-by-reboot |
     xargs -P "${JOBS:-2}" -n 1 "$0"
   exit
 fi
@@ -78,10 +75,10 @@ expect() {  # expect <pattern>...: wait until the patterns are in the log in thi
   in_order "$@" || fail "$n: the log has no '$missing' after the patterns before it"
 }
 
-seen() {  # seen: the kernel command line and the OS name of the system that booted last
+seen() {  # seen: the kernel version, command line and OS name of the system that booted last
   local p
-  for p in 'Command line: ' 'Welcome to '; do
-    grep -a -- "$p" "$log" | tail -n 1 | sed "s/\x1b\[[0-9;]*m//g; s/\r//; s/.*$p/$p/"
+  for p in 'Linux version [^ ]*' 'Command line: .*' 'Welcome to .*'; do
+    sed 's/\x1b\[[0-9;]*m//g; s/\r//' "$log" | grep -ao -- "$p" | tail -n 1
   done
 }
 
@@ -91,6 +88,33 @@ memory_os_true() {
   files=$(debugfs -R 'ls -p /' "$part" 2>/dev/null)
   grep -q '/target-vmlinuz/' <<< "$files" || fail "$n: disk 0 has no target-vmlinuz"
   grep -q '/memory-os.true/' <<< "$files"
+}
+
+# published <tag> <transition> <OS name> [qemu option]...: install docker.io/config0/ec2-boot-image-<tag>
+# on the disks of this case, which may already hold another OS, and boot it.
+published() {
+  local image=docker.io/config0/ec2-boot-image-$1 transition=$2 os=$3
+  shift 3
+  printf 'IMAGE=%s\nTRANSITION=%s\n' "$image" "$transition" > "$s3/instances/i-$n/definition.env"
+  touch "$s3/instances/i-$n/install"
+  # After TRANSITION=reboot, the way back to the memory OS: create /memory-os.true on disk 0.
+  # grep without -q: an early exit of grep fails the pipe under pipefail.
+  if ! debugfs -R 'ls -p /' "$part" 2>/dev/null | grep '/memory-os.true/' > /dev/null; then
+    : > "$dir/empty"
+    debugfs -w -R "write $dir/empty /memory-os.true" "$part" > /dev/null 2>&1
+    memory_os_true || fail "$n: cannot create memory-os.true"
+  fi
+  if [ "$transition" = kexec ]; then
+    boot -no-reboot "$@"
+    expect "ec2-install-boot: installed $image" "Command line: $cmdline" "Welcome to .*$os" "$multi_user"
+    memory_os_true || fail "$n: memory-os.true is gone"
+  else
+    boot "$@"
+    expect "ec2-install-boot: installed $image" "Command line: BOOT_IMAGE=/target-vmlinuz $cmdline" "Welcome to .*$os" "$multi_user"
+    ! memory_os_true || fail "$n: memory-os.true is still there"
+  fi
+  [ ! -e "$s3/instances/i-$n/install" ] || fail "$n: install is still in S3"
+  echo "PASS: install $image with TRANSITION=$transition: $os reaches multi-user. $(seen | paste -sd '|')"
 }
 
 # The product image stays as it is. Only the test's copy of the GRUB file points at the fakes.
@@ -153,42 +177,19 @@ case $1 in
     refuse "installing"
     echo "PASS: two more disks without EBS device names: it refuses to choose one to wipe"
     ;;
-  7-rocky-to-ubuntu)
-    boot -no-reboot
-    expect "ec2-install-boot: installed docker.io/config0/ec2-boot-image-rocky:latest" \
-      "Command line: $cmdline" 'Welcome to .*Rocky Linux' "$multi_user"
-    [ ! -e $s3/instances/i-7/install ] || fail "install is still in S3"
-    memory_os_true || fail "memory-os.true is gone"
-    echo "PASS: install the published Rocky image with TRANSITION=kexec: Rocky reaches multi-user. $(seen)"
-    # The same disks, now with a blank third disk. Disk 1 has the label TARGET_ROOT, so it is still disk 1.
-    published ubuntu kexec > $s3/instances/i-7/definition.env
-    touch $s3/instances/i-7/install
+  # Between them, 7 and 8 convert Rocky 9 and Rocky 10 to Ubuntu and back, each OS once by each transition.
+  7-convert-by-kexec)
+    published rocky:9 kexec 'Rocky Linux 9'
+    # A blank third disk now. Disk 1 has the label TARGET_ROOT, so it is still disk 1.
     truncate -s 1G "$dir/disk2"
-    boot -no-reboot -drive "file=$dir/disk2,if=none,id=d2,format=raw" -device nvme,drive=d2,serial=disk2
-    expect "ec2-install-boot: installed docker.io/config0/ec2-boot-image-ubuntu:latest" \
-      "Command line: $cmdline" 'Welcome to .*Ubuntu' "$multi_user"
-    [ ! -e $s3/instances/i-7/install ] || fail "install is still in S3"
-    debugfs -R 'cat /usr/lib/os-release' "$dir/disk1" 2>/dev/null | grep -qx 'ID=ubuntu' || fail "disk 1 has no Ubuntu"
+    published ubuntu:latest kexec Ubuntu -drive "file=$dir/disk2,if=none,id=d2,format=raw" -device nvme,drive=d2,serial=disk2
+    debugfs -R 'cat /usr/lib/os-release' "$dir/disk1" 2>/dev/null | grep -x 'ID=ubuntu' > /dev/null || fail "disk 1 has no Ubuntu"
     cmp -s -n 1048576 "$dir/disk2" /dev/zero || fail "the blank third disk was written"
-    echo "PASS: convert to the published Ubuntu image with TRANSITION=kexec: Ubuntu reaches multi-user. $(seen)"
+    published rocky:10 kexec 'Rocky Linux 10'
     ;;
-  8-ubuntu-to-rocky)
-    boot
-    expect "ec2-install-boot: installed docker.io/config0/ec2-boot-image-ubuntu:latest" \
-      "Command line: BOOT_IMAGE=/target-vmlinuz $cmdline" 'Welcome to .*Ubuntu' "$multi_user"
-    [ ! -e $s3/instances/i-8/install ] || fail "install is still in S3"
-    ! memory_os_true || fail "memory-os.true is still there"
-    echo "PASS: install the published Ubuntu image with TRANSITION=reboot: Ubuntu reaches multi-user. $(seen)"
-    # Back to the memory OS the documented way: create /memory-os.true on disk 0.
-    : > "$dir/empty"
-    debugfs -w -R "write $dir/empty /memory-os.true" "$part" > /dev/null 2>&1
-    memory_os_true || fail "cannot create memory-os.true"
-    published rocky reboot > $s3/instances/i-8/definition.env
-    touch $s3/instances/i-8/install
-    boot
-    expect "ec2-install-boot: installed docker.io/config0/ec2-boot-image-rocky:latest" \
-      "Command line: BOOT_IMAGE=/target-vmlinuz $cmdline" 'Welcome to .*Rocky Linux' "$multi_user"
-    [ ! -e $s3/instances/i-8/install ] || fail "install is still in S3"
-    echo "PASS: convert to the published Rocky image with TRANSITION=reboot: Rocky reaches multi-user. $(seen)"
+  8-convert-by-reboot)
+    published rocky:10 reboot 'Rocky Linux 10'
+    published ubuntu:latest reboot Ubuntu
+    published rocky:9 reboot 'Rocky Linux 9'
     ;;
 esac
