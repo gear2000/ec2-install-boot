@@ -1,3 +1,118 @@
 # ec2-install-boot
 
-An image on top of [ec2-memory-os](https://github.com/gear2000/ec2-memory-os) that installs an OCI image onto disk 1 of an EC2 instance and boots it, directed by S3.
+An image on top of [ec2-memory-os](https://github.com/gear2000/ec2-memory-os) that installs an OCI image onto disk 1 of an EC2 instance and boots it, directed by S3. The same repository has the CLI that manages the S3 bucket.
+
+It exists in the same three forms as ec2-memory-os:
+
+- an OCI image, `config0/ec2-install-boot` on Docker Hub, public.
+- `vmlinuz` and `initrd.img`.
+- `disk.raw`, the image of disk 0.
+
+## What happens at boot
+
+Disk 0 has the label `BOOT_CTRL` and holds GRUB. While `/memory-os.true` exists on it, GRUB boots the memory OS. One service then runs `boot.sh`:
+
+- `instances/<instance id>/install` exists in S3: wipe disk 1, unpack `IMAGE` onto it, copy its kernel and initrd to disk 0, delete `install` from S3, and boot the new OS.
+  - `TRANSITION=kexec`: boot it with kexec. `/memory-os.true` stays, so the next reboot goes through the memory OS again.
+  - `TRANSITION=reboot`: delete `/memory-os.true` and reboot. GRUB then boots disk 1 directly.
+- `install` is missing and disk 1 has an OS: boot it with kexec.
+- `install` is missing and disk 1 has no OS: stay in the memory OS.
+
+If anything fails, the instance stays in the memory OS and the serial console says why. `install` stays in S3, so the next boot of the memory OS tries again.
+
+After `TRANSITION=reboot`, S3 is not read any more. To install again, create `/memory-os.true` on the `BOOT_CTRL` disk and reboot.
+
+Disk 1 is the only NVMe disk besides disk 0, not counting instance store. If there are more, it is the one with the first EBS device name (`sdb` before `sdc`). **A data disk attached without a disk 1 is taken for disk 1 and wiped.**
+
+## The instance
+
+Tags. "Allow tags in instance metadata" must be on:
+
+```
+ec2-install-boot-bucket    = my-bucket
+ec2-install-boot-group-id  = web        (optional)
+```
+
+The instance role needs, on a bucket in the same region:
+
+- `s3:GetObject` on `definitions/*` and `instances/*`
+- `s3:DeleteObject` on `instances/*/install`
+- `s3:ListBucket` on the bucket. Without it S3 answers "access denied" for a missing file, and the boot stops there.
+
+It also needs 2 GB of RAM.
+
+## The bucket
+
+```
+my-bucket/
+├─ definitions/
+│  ├─ default/definition.env
+│  └─ web/
+│     ├─ definition.env       IMAGE=docker.io/me/my-os:1
+│     │                       TRANSITION=reboot
+│     └─ rc.local             (optional)
+└─ instances/
+   └─ i-0abc123/
+      ├─ definition.env       (optional) DEFINITION=web, or IMAGE and TRANSITION
+      ├─ rc.local             (optional)
+      └─ install              (empty; its presence means "install")
+```
+
+`TRANSITION` is `kexec` or `reboot`. Missing means `kexec`.
+
+The first of these that exists gives both `IMAGE` and `TRANSITION`:
+
+1. `IMAGE` in the file of the instance
+2. the definition that `DEFINITION` in the file of the instance names. If that definition does not exist, the install fails.
+3. `definitions/<group-id tag>/definition.env`
+4. `definitions/default/definition.env`
+
+A mistake in these files is an error, never a reason to try the next file:
+
+- In the file of an instance, `TRANSITION` is only valid together with `IMAGE`. Alone or next to `DEFINITION`, the install fails.
+- A definition without `IMAGE` makes the install fail.
+- Keys other than these three are not allowed. In the file of an instance, an unknown key or a wrong `TRANSITION` stops the boot service, even when no install is pending.
+
+`rc.local`: the first one found in the folder of the instance, the folder of its `DEFINITION` or else of its group-id tag, and `definitions/default/`. It runs as root in place of `boot.sh`. It can use `ec2-install-boot self` and `ec2-install-boot export`.
+
+`IMAGE` must be public, for amd64, and bootable: `/boot` has `vmlinuz-<version>` and `initrd.img-<version>` or `initramfs-<version>.img`. A plain `ubuntu:26.04` has neither. The initrd must be able to mount root by label from an NVMe disk.
+
+## The CLI
+
+`ec2-install-boot` uses your normal AWS credentials and region. The bucket comes from `--bucket` or `EC2_INSTALL_BOOT_BUCKET`.
+
+```
+ec2-install-boot definition list
+ec2-install-boot definition set web --image docker.io/me/my-os:1 --transition reboot
+ec2-install-boot definition show web
+ec2-install-boot definition delete web
+ec2-install-boot definition set-rc-local web ./rc.local
+ec2-install-boot definition delete-rc-local web
+
+ec2-install-boot instance set i-0abc123 --definition web
+ec2-install-boot instance set i-0abc123 --image docker.io/me/my-os:2
+ec2-install-boot instance show i-0abc123 --group-id web    # the resolved values, and if an install is pending
+ec2-install-boot instance install i-0abc123
+ec2-install-boot instance cancel i-0abc123
+ec2-install-boot instance delete i-0abc123
+ec2-install-boot instance set-rc-local i-0abc123 ./rc.local
+ec2-install-boot instance delete-rc-local i-0abc123
+```
+
+`definition delete` and `instance delete` delete the whole folder. `show` cannot read the tags of the instance, so give it the group with `--group-id`.
+
+## Build and test
+
+```
+task build   # writes out/vmlinuz, out/initrd.img, out/disk.raw and out/ec2-install-boot
+task test    # runs the unit tests, then installs and boots in QEMU with fakes of the metadata service, S3 and a registry
+```
+
+The GitHub Action does both, and on `main` it pushes the OCI image.
+
+## Not proven
+
+- Nothing here has run on a real EC2 instance, or against the real metadata service or S3.
+- Finding disk 1 by EBS device name when there are more than two disks. QEMU disks have no EBS name.
+- Only an Ubuntu 26.04 image was installed. `selinux=0` and the Red Hat initrd name are not tested on a real Rocky image.
+- The kernel on disk 0 is the one from the install. A kernel update inside the OS on disk 1 does not change it.

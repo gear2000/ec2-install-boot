@@ -1,0 +1,37 @@
+version: '3'
+
+vars:
+  IMAGE: docker.io/config0/ec2-install-boot
+
+tasks:
+  build:
+    desc: Build out/vmlinuz, out/initrd.img, out/disk.raw and the CLI out/ec2-install-boot
+    cmds:
+      - docker build --target boot --output type=local,dest=out .
+
+  test:
+    desc: Run the Go unit tests, then boot out/disk.raw in QEMU. JOBS is the number of machines at a time
+    cmds:
+      - task: unit
+      - task: qemu
+
+  unit:
+    desc: Run the Go unit tests
+    cmds:
+      - docker build --progress plain --target unit --output type=cacheonly .
+
+  qemu:
+    desc: Boot out/disk.raw in QEMU with an empty disk 1 and a fake metadata service, S3 and registry
+    cmds:
+      - docker build -q -t ec2-install-boot-target test/target
+      - docker save -o out/target.tar ec2-install-boot-target
+      - docker build -q -f Dockerfile.test -t ec2-install-boot-test .
+      - docker run --rm --device /dev/kvm -e JOBS -v "{{.ROOT_DIR}}/out:/out:ro" -v "{{.ROOT_DIR}}/out/target.tar:/target.tar:ro" ec2-install-boot-test
+
+  push:
+    desc: Push the OCI image. Needs a docker login to Docker Hub
+    requires:
+      vars: [TAG]
+    cmds:
+      - docker build --target os -t {{.IMAGE}}:latest -t {{.IMAGE}}:{{.TAG}} .
+      - docker push --all-tags {{.IMAGE}}

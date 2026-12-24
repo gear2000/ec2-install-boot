@@ -1,0 +1,15 @@
+# QEMU and the fake AWS, to test the boot without an EC2 instance.
+FROM golang:1.27 AS fake
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY test/fake/ test/fake/
+RUN CGO_ENABLED=0 go build -o /fake ./test/fake
+
+FROM ubuntu:26.04
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 e2fsprogs \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=fake /fake /usr/local/bin/
+COPY test/boot.sh /boot.sh
+ENTRYPOINT ["/boot.sh"]

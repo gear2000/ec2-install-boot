@@ -1,0 +1,11 @@
+[Unit]
+Description=Report the root filesystem and the host name
+
+[Service]
+Type=oneshot
+StandardOutput=journal+console
+ExecStart=findmnt -no SOURCE,FSTYPE,LABEL,OPTIONS /
+ExecStart=uname -n
+
+[Install]
+WantedBy=multi-user.target

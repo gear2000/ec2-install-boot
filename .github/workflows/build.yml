@@ -1,0 +1,46 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install task
+        run: sudo snap install task --classic
+
+      - name: Build vmlinuz, initrd.img, disk.raw and the CLI
+        run: task build
+
+      - name: Run the unit tests, and install and boot in QEMU
+        run: task test
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ec2-install-boot-linux-amd64
+          path: out/ec2-install-boot
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: boot-files
+          path: |
+            out/vmlinuz
+            out/initrd.img
+            out/disk.raw
+
+      - name: Push the OCI image
+        if: github.ref == 'refs/heads/main'
+        env:
+          TAG: ${{ github.sha }}
+        run: |
+          echo "${{ secrets.DOCKERHUB_TOKEN }}" | docker login -u config0 --password-stdin
+          task push
