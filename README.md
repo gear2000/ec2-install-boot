@@ -67,6 +67,12 @@ The first of these that exists gives both `IMAGE` and `TRANSITION`:
 3. `definitions/<group-id tag>/definition.env`
 4. `definitions/default/definition.env`
 
+A mistake in these files is an error, never a reason to try the next file:
+
+- In the file of an instance, `TRANSITION` is only valid together with `IMAGE`. Alone or next to `DEFINITION`, the install fails.
+- A definition without `IMAGE` makes the install fail.
+- Keys other than these three are not allowed. In the file of an instance, an unknown key or a wrong `TRANSITION` stops the boot service, even when no install is pending.
+
 `rc.local`: the first one found in the folder of the instance, the folder of its `DEFINITION` or else of its group-id tag, and `definitions/default/`. It runs as root in place of `boot.sh`. It can use `ec2-install-boot self` and `ec2-install-boot export`.
 
 `IMAGE` must be public, for amd64, and bootable: `/boot` has `vmlinuz-<version>` and `initrd.img-<version>` or `initramfs-<version>.img`. A plain `ubuntu:26.04` has neither. The initrd must be able to mount root by label from an NVMe disk.

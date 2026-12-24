@@ -67,6 +67,9 @@ func main() {
 
 // export streams, so the image never has to fit in RAM.
 // ponytail: public images only. A private registry needs credentials on the instance.
+// ponytail: the library writes the newest layer first. A hard link whose target a later layer
+// changed or deleted comes out wrong or makes tar fail, and a relative link that points outside the
+// image is left out. Unpacking layer by layer from the oldest would fix the first.
 func export(ctx context.Context, image string, out io.Writer) error {
 	ref, err := name.ParseReference(image)
 	if err != nil {

@@ -79,8 +79,8 @@ install_os() {  # install_os <image>
   [ -L $root/etc/resolv.conf ] || [ -s $root/etc/resolv.conf ] || rm -f $root/etc/resolv.conf
   : > $root/etc/machine-id
 
-  cp "$kernel" $disk0/target-vmlinuz
   cp "$initrd" $disk0/target-initrd.img
+  cp "$kernel" $disk0/target-vmlinuz
   umount $root
   sync -f $disk0
   say "installed $image with the kernel ${kernel##*/}"
