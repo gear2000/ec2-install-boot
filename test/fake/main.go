@@ -25,7 +25,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
 )
 
-const instances = 6
+const instances = 8
 
 func main() {
 	dir := os.Args[1]

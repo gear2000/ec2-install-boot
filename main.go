@@ -86,7 +86,7 @@ func export(ctx context.Context, image string, out io.Writer) error {
 }
 
 func self(ctx context.Context, args []string, out io.Writer) error {
-	command := strings.Join(args[:1], "")
+	command := args[0]
 	if want := map[string]int{"show": 1, "get": 2, "delete": 2}[command]; want != len(args) {
 		return errors.New(usage)
 	}
@@ -228,9 +228,6 @@ func operate(ctx context.Context, open func(context.Context, string) (store, err
 		return nil
 	case "definition delete", "instance delete":
 		keys, err := s.list(ctx, folder+"/")
-		if err == nil && len(keys) == 0 {
-			err = fmt.Errorf("%s/ does not exist", folder)
-		}
 		if err != nil {
 			return err
 		}
@@ -247,11 +244,11 @@ func operate(ctx context.Context, open func(context.Context, string) (store, err
 		}
 		return s.put(ctx, folder+"/rc.local", data)
 	case "definition delete-rc-local", "instance delete-rc-local":
-		return deleteExisting(ctx, s, folder+"/rc.local")
+		return s.delete(ctx, folder+"/rc.local")
 	case "instance install":
 		return s.put(ctx, folder+"/install", nil)
 	case "instance cancel":
-		return deleteExisting(ctx, s, folder+"/install")
+		return s.delete(ctx, folder+"/install")
 	}
 	panic("no code for " + command)
 }
@@ -275,16 +272,4 @@ func checkDefinition(ctx context.Context, s store, d definition) error {
 		return err
 	}
 	return checkTransition(d.Transition)
-}
-
-// deleteExisting fails on a missing object, because S3 itself does not.
-func deleteExisting(ctx context.Context, s store, key string) error {
-	_, found, err := s.get(ctx, key)
-	if err == nil && !found {
-		err = fmt.Errorf("%s does not exist", key)
-	}
-	if err != nil {
-		return err
-	}
-	return s.delete(ctx, key)
 }

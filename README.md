@@ -22,7 +22,7 @@ If anything fails, the instance stays in the memory OS and the serial console sa
 
 After `TRANSITION=reboot`, S3 is not read any more. To install again, create `/memory-os.true` on the `BOOT_CTRL` disk and reboot.
 
-Disk 1 is the only NVMe disk besides disk 0, not counting instance store. If there are more, it is the one with the first EBS device name (`sdb` before `sdc`). **A data disk attached without a disk 1 is taken for disk 1 and wiped.**
+Disk 1 is the NVMe disk besides disk 0 that has the label `TARGET_ROOT`, not counting instance store. If two disks have it, the install fails. If no disk has it, disk 1 is the only NVMe disk besides disk 0, and if there are more, the one with the first EBS device name (`sdb` before `sdc`). **A data disk attached without a disk 1 is taken for disk 1 and wiped.**
 
 ## The instance
 
@@ -106,6 +106,7 @@ ec2-install-boot instance delete-rc-local i-0abc123
 ```
 task build   # writes out/vmlinuz, out/initrd.img, out/disk.raw and out/ec2-install-boot
 task test    # runs the unit tests, then installs and boots in QEMU with fakes of the metadata service, S3 and a registry
+             # It also installs the published Rocky and Ubuntu boot images from Docker Hub, and converts between them
 ```
 
 The GitHub Action does both, and on `main` it pushes the OCI image.
@@ -114,5 +115,4 @@ The GitHub Action does both, and on `main` it pushes the OCI image.
 
 - Nothing here has run on a real EC2 instance, or against the real metadata service or S3.
 - Finding disk 1 by EBS device name when there are more than two disks. QEMU disks have no EBS name.
-- Only an Ubuntu 26.04 image was installed. `selinux=0` and the Red Hat initrd name are not tested on a real Rocky image.
 - The kernel on disk 0 is the one from the install. A kernel update inside the OS on disk 1 does not change it.
