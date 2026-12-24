@@ -32,16 +32,18 @@ part="$dir/disk0?offset=1048576"
 qemu=
 
 fail() {
+  [ -s "$log" ] || echo "the machine printed nothing on the serial console"
   cat "$log"
   echo "FAIL: $*" >&2
   exit 1
 }
 trap '[ -z "$qemu" ] || kill "$qemu" 2>/dev/null || true' EXIT
 
+# bootindex: without it the BIOS boots the disk that answers first, and that is sometimes disk 1.
 boot() {  # boot [qemu option]...: start the instance. It keeps its two disks from boot to boot.
   : > "$log"
   qemu-system-x86_64 -enable-kvm -cpu host -m 2048 -display none -serial "file:$log" \
-    -drive "file=$dir/disk0,if=none,id=d0,format=raw" -device nvme,drive=d0,serial=disk0 \
+    -drive "file=$dir/disk0,if=none,id=d0,format=raw" -device nvme,drive=d0,serial=disk0,bootindex=1 \
     -drive "file=$dir/disk1,if=none,id=d1,format=raw" -device nvme,drive=d1,serial=disk1 \
     -netdev user,id=n0 -device virtio-net-pci,netdev=n0 "$@" &
   qemu=$!
@@ -79,11 +81,11 @@ debugfs -R "dump /grub/grub.cfg $dir/grub.cfg" "$part" 2>/dev/null
 env="systemd.setenv=AWS_EC2_METADATA_SERVICE_ENDPOINT=http://10.0.2.2:900$n"
 env+=" systemd.setenv=AWS_ENDPOINT_URL_S3=http://10.0.2.2:900$n"
 sed -i "s|kho=off|& $env|" "$dir/grub.cfg"
-grep -q "linux.*$env" "$dir/grub.cfg"
 debugfs -w "$part" -f - > /dev/null 2>&1 <<CMDS
 rm /grub/grub.cfg
 write $dir/grub.cfg /grub/grub.cfg
 CMDS
+debugfs -R 'cat /grub/grub.cfg' "$part" 2>/dev/null | grep "linux.*$env" > /dev/null || fail "$n: cannot edit grub.cfg"
 
 cmdline='root=LABEL=TARGET_ROOT ro console=ttyS0 selinux=0'
 running='/dev/nvme[01]n1 *ext4 *TARGET_ROOT *rw'
