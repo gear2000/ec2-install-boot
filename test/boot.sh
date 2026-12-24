@@ -183,7 +183,8 @@ case $1 in
     # A blank third disk now. Disk 1 has the label TARGET_ROOT, so it is still disk 1.
     truncate -s 1G "$dir/disk2"
     published ubuntu:latest kexec Ubuntu -drive "file=$dir/disk2,if=none,id=d2,format=raw" -device nvme,drive=d2,serial=disk2
-    debugfs -R 'cat /usr/lib/os-release' "$dir/disk1" 2>/dev/null | grep -x 'ID=ubuntu' > /dev/null || fail "disk 1 has no Ubuntu"
+    release=$(debugfs -R 'cat /usr/lib/os-release' "$dir/disk1" 2>&1)
+    grep -x 'ID=ubuntu' <<< "$release" > /dev/null || fail "disk 1 has no Ubuntu. debugfs says: $release"
     cmp -s -n 1048576 "$dir/disk2" /dev/zero || fail "the blank third disk was written"
     published rocky:10 kexec 'Rocky Linux 10'
     ;;
