@@ -98,7 +98,8 @@ published() {
   printf 'IMAGE=%s\nTRANSITION=%s\n' "$image" "$transition" > "$s3/instances/i-$n/definition.env"
   touch "$s3/instances/i-$n/install"
   # After TRANSITION=reboot, the way back to the memory OS: create /memory-os.true on disk 0.
-  if ! debugfs -R 'ls -p /' "$part" 2>/dev/null | grep -q '/memory-os.true/'; then
+  # grep without -q: an early exit of grep fails the pipe under pipefail.
+  if ! debugfs -R 'ls -p /' "$part" 2>/dev/null | grep '/memory-os.true/' > /dev/null; then
     : > "$dir/empty"
     debugfs -w -R "write $dir/empty /memory-os.true" "$part" > /dev/null 2>&1
     memory_os_true || fail "$n: cannot create memory-os.true"
@@ -182,7 +183,7 @@ case $1 in
     # A blank third disk now. Disk 1 has the label TARGET_ROOT, so it is still disk 1.
     truncate -s 1G "$dir/disk2"
     published ubuntu:latest kexec Ubuntu -drive "file=$dir/disk2,if=none,id=d2,format=raw" -device nvme,drive=d2,serial=disk2
-    debugfs -R 'cat /usr/lib/os-release' "$dir/disk1" 2>/dev/null | grep -qx 'ID=ubuntu' || fail "disk 1 has no Ubuntu"
+    debugfs -R 'cat /usr/lib/os-release' "$dir/disk1" 2>/dev/null | grep -x 'ID=ubuntu' > /dev/null || fail "disk 1 has no Ubuntu"
     cmp -s -n 1048576 "$dir/disk2" /dev/zero || fail "the blank third disk was written"
     published rocky:10 kexec 'Rocky Linux 10'
     ;;
