@@ -140,6 +140,12 @@ func TestCommands(t *testing.T) {
 		{"instance show i-1 --group-id web --bucket c", "IMAGE=a/b:1\nTRANSITION=reboot\nSOURCE=definitions/web/definition.env\nRC_LOCAL=\nINSTALL=none\nPROBLEM=\n"},
 		{"definition delete web", ""},
 		{"definition list", "default\n"},
+		// Deleting what does not exist succeeds, as in S3.
+		{"definition delete web", ""},
+		{"instance cancel i-1", ""},
+		{"instance delete i-1", ""},
+		{"instance delete-rc-local i-1", ""},
+		{"definition list", "default\n"},
 	} {
 		if got, err := run(step.line); err != nil || got != step.want {
 			t.Fatalf("%s: got %q, %v", step.line, got, err)
@@ -148,9 +154,9 @@ func TestCommands(t *testing.T) {
 	before := len(s)
 	for _, line := range []string{
 		"definition set web", "definition set web --image a --transition halt", "definition set a/b --image a",
-		"definition delete web", "definition show web", "definition set web --image a --definition default",
+		"definition show web", "definition set web --image a --definition default",
 		"instance set i-1 --definition web", "instance set i-1 --definition default --image a", "instance set web --image a",
-		"instance cancel i-1", "instance delete i-1", "instance delete-rc-local i-1", "instance install", "instance start i-1",
+		"instance install", "instance start i-1",
 	} {
 		if _, err := run(line); err == nil {
 			t.Errorf("%s: no error", line)

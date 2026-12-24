@@ -41,6 +41,7 @@ jobs:
         if: github.ref == 'refs/heads/main'
         env:
           TAG: ${{ github.sha }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
-          echo "${{ secrets.DOCKERHUB_TOKEN }}" | docker login -u config0 --password-stdin
+          echo "$DOCKERHUB_TOKEN" | docker login -u config0 --password-stdin
           task push

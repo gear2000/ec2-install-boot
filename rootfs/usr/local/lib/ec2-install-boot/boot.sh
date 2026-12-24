@@ -24,16 +24,26 @@ disk0=/mnt/disk0 root=/mnt/target
 mkdir -p $disk0 $root
 mount LABEL=BOOT_CTRL $disk0
 
-# ponytail: disk 1 is the only NVMe disk besides disk 0 (label BOOT_CTRL). With more disks it is the
-# one with the first EBS device name (sdb before sdc), which EBS keeps in the NVMe identify data.
-# Instance store is skipped. Limits: a data disk attached without a disk 1 is taken for disk 1, and
-# two-letter names (xvdba) sort before xvdc.
+# ponytail: disk 1 is the NVMe disk besides disk 0 (label BOOT_CTRL) that has the label TARGET_ROOT.
+# If no disk has it, disk 1 is the only other NVMe disk. With more disks it is the one with the first
+# EBS device name (sdb before sdc), which EBS keeps in the NVMe identify data. Instance store is
+# skipped. Limits: a data disk attached without a disk 1 is taken for disk 1, and two-letter names
+# (xvdba) sort before xvdc.
 find_disk1() {
-  local boot others disk name names=""
+  local boot others labelled disk name names=""
+  udevadm settle
   boot=$(lsblk -npo PKNAME "$(blkid -L BOOT_CTRL)")
+  [ -n "$boot" ] || die "cannot find the disk of the BOOT_CTRL partition"
   others=$(lsblk -dnpo NAME,TYPE,MODEL |
     awk -v boot="$boot" '$1 ~ /nvme/ && $2 == "disk" && $1 != boot && !/NVMe Instance Storage/ {print $1}')
   [ -n "$others" ] || die "there is no disk 1"
+  # shellcheck disable=SC2086
+  labelled=$(lsblk -dnpo NAME,LABEL $others | awk '$2 == "TARGET_ROOT" {print $1}')
+  if [ -n "$labelled" ]; then
+    [ "$(wc -l <<< "$labelled")" = 1 ] || die "more than one disk has the label TARGET_ROOT: ${labelled//$'\n'/ }"
+    echo "$labelled"
+    return
+  fi
   if [ "$(wc -l <<< "$others")" = 1 ]; then
     echo "$others"
     return
