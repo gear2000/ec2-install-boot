@@ -1,0 +1,13 @@
+# The output reaches the serial console because GRUB boots the memory OS with
+# systemd.journald.forward_to_console=1.
+[Unit]
+Description=Install the OS on disk 1 when S3 asks for it, and boot it
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/ec2-install-boot/boot.sh
+
+[Install]
+WantedBy=multi-user.target
