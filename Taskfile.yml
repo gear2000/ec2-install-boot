@@ -7,8 +7,8 @@ vars:
     sh: git describe --always --dirty --abbrev=40 --exclude='*'
   # The boot images that the QEMU test builds stage 1 from and installs as stage 2: commit tags on
   # Docker Hub, so that both come from the same image.
-  ROCKY: docker.io/config0/ec2-boot-image-rocky:dae18f4c207b46689944909bc0f13656e42b47f4
-  UBUNTU: docker.io/config0/ec2-boot-image-ubuntu:6cb11e90abb8e6587f89b0adada9337e3dc775a0
+  ROCKY: docker.io/config0/ec2-boot-image-rocky:3737484ce2ed86da2d897043749bb8742a1a3854
+  UBUNTU: docker.io/config0/ec2-boot-image-ubuntu:a8c6d3a4101f98e9523f905dd1917dd28f1a008d
 
 tasks:
   build:
