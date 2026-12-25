@@ -8,6 +8,7 @@ StandardOutput=journal+console
 ExecStart=findmnt -no SOURCE,FSTYPE,LABEL,OPTIONS /
 ExecStart=uname -n
 ExecStart=-sh -c 'echo "DATA: $(findmnt -no LABEL /data) $(cat /data/marker)"'
+ExecStart=-sh -c 'echo "FSTAB: $(grep PERSISTENT /etc/fstab)"'
 
 [Install]
 WantedBy=multi-user.target

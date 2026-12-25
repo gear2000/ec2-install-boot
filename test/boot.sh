@@ -159,21 +159,20 @@ data_disk() {
 case $1 in
   1-kexec)
     # Beside the blank disk 1 there is a disk with a filesystem labelled PERSISTENT. It is not disk 1.
+    # The running OS reports /data and its fstab: debugfs on a disk that the guest has mounted can read stale blocks.
     data_disk "$dir/disk2" -L PERSISTENT
     disk2=(-drive "file=$dir/disk2,if=none,id=d2,format=raw" -device "nvme,drive=d2,serial=disk2")
     boot -no-reboot "${disk2[@]}"
     expect "the filesystem labelled PERSISTENT on /dev/nvme[0-9]n1 will be mounted on /data" \
-      "ec2-install-boot: installed 10.0.2.2:9001/target" "Command line: $cmdline" "$running" "]: i-1" "DATA: PERSISTENT the data"
+      "ec2-install-boot: installed 10.0.2.2:9001/target" "Command line: $cmdline" "$running" "]: i-1" "DATA: PERSISTENT the data" \
+      "FSTAB: LABEL=PERSISTENT /data ext4 defaults,nofail 0 2"
     [ ! -e $s3/instances/i-1/install ] || fail "install is still in S3"
     memory_os_true || fail "memory-os.true is gone"
     echo "PASS: install with TRANSITION=kexec: the OS on disk 1 runs, install is deleted, memory-os.true stays"
-    debugfs -R 'cat /etc/fstab' "$dir/disk1" 2>/dev/null | grep -qx 'LABEL=PERSISTENT /data ext4 defaults,nofail 0 2' ||
-      fail "the fstab of the OS has no line for PERSISTENT"
     echo "PASS: a blank disk 1 is used beside a disk with data, and the OS mounts the PERSISTENT filesystem on /data"
     boot -no-reboot "${disk2[@]}"
     expect "no install is pending and disk 1 has an OS" "Command line: $cmdline" "$running" "DATA: PERSISTENT the data"
     refuse "installing"
-    [ "$(debugfs -R 'cat /marker' "$dir/disk2" 2>/dev/null)" = "the data" ] || fail "the marker on PERSISTENT changed"
     echo "PASS: next boot without install: the memory OS boots the OS on disk 1 by kexec, /data is mounted, its file is intact"
     ;;
   2-reboot)
