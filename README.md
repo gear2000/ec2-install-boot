@@ -147,8 +147,9 @@ Old AMIs and their snapshots stay until you delete them. The GitHub Action does 
 
 ## Not proven
 
-- Proven on one `t3.small` in ap-northeast-1 with an AMI from `task ami`, using the published Ubuntu, Rocky 10 and Rocky 9 images: the first boot, an install by kexec and by reboot, conversion between the three images, the way back through `/memory-os.true`, and an `rc.local`. Nothing else has run on a real EC2 instance.
+- Proven on one `t3.small` in ap-northeast-1 with an AMI from `task ami`, using the published Ubuntu, Rocky 10 and Rocky 9 images: the first boot, an install by kexec and by reboot, conversion between the three images, the way back through `/memory-os.true`, and an `rc.local`.
+- Proven on 2026-12-25 on one more `t3.small` there, with three and then four disks: Ubuntu from a private ECR repository with the token of the instance role, `DEFINITION` in the file of the instance, `TRANSITION=reboot` alone there (through GRUB), `instance cancel`, an `rc.local` in `definitions/default` with a group-id that has no folder, the refusal when every disk without the label has data (those disks stayed byte-identical), the `PERSISTENT` disk on `/data` through four installs, and time sync in the memory OS, Ubuntu, Rocky 9 and Rocky 10.
+- The retry and reboot when S3, the metadata service or the registry cannot be reached is proven in QEMU only.
 - Finding disk 1 by EBS device name among more than one blank disk. QEMU disks have no EBS name.
-- The blank disk rule, the `PERSISTENT` disk and the retry and reboot are proven in QEMU only, `TRANSITION` in the file of an instance by the unit tests only, and the ECR login by a unit test against a fake ECR only.
 
 License: Apache License 2.0, see [LICENSE](LICENSE).
