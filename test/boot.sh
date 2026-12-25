@@ -659,7 +659,19 @@ case $1 in
     echo "PASS: an install puts the two STAGE2_SCRIPTS on disk 1 with mode 0755, and nothing else is in their directory"
     to_stage2 "nothing is pending in S3"
     refuse SCRIPT
-    echo "PASS: stage 1 runs no script and boots the stage 2 that a script installed"
+    echo "PASS: a stage 2 image without a unit for STAGE2_SCRIPTS boots, and no script runs"
+    # The published image has that unit.
+    pair ubuntu
+    cli instance set "$id" --stage0-scripts=
+    reinstall
+    predicts stage2
+    boot
+    expect "$stage1" "$switched" "SCRIPT $one runs as root" "SCRIPT $two runs as root"
+    [ "$(clean | grep -ac 'SCRIPT .* runs as')" = 2 ] || fail "each of the two scripts must run once"
+    # If stage 1 had the unit too, it would say there that it skips it.
+    before=$(clean | sed "/$switched/,\$d")
+    [[ $before != *stage2.d* ]] || fail "stage 1 has the unit that runs the scripts"
+    echo "PASS: STAGE2_SCRIPTS go from S3 to disk 1, and stage 2 runs them once, as root, sorted by name. Stage 1 has nothing that runs them"
     ;;
   20-no-data)
     # Disk 1 has an older system. The registry has both images, and at first it sends no data of stage 2.
