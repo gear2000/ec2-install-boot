@@ -40,7 +40,9 @@ for d in /proc/[0-9]*; do
 done
 p "deleted exe: $deleted"
 p "processes: $(for d in /proc/[0-9]*; do [ -n "$(tr -d '\0' < "$d/cmdline" 2>/dev/null)" ] && cat "$d/comm" 2>/dev/null; done | sort | uniq -c | awk '{printf "%s(%s) ", $2, $1}')"
-p "net: $(ip -4 -o address show scope global 2>/dev/null | awk '{print $2, $4}' | tr '\n' ' ')"
+# The local IPv4 addresses other than 127.x, from the kernel: not every image has ip.
+net=$(awk '/\/32 host LOCAL/ {print a} {a = $2}' /proc/net/fib_trie | grep -v '^127\.' | sort -u | tr '\n' ' ')
+p "net: ${net:-none}, default route via $(awk '$2 == "00000000" {print $1}' /proc/net/route | head -n 1)"
 p "dns: $(getent hosts registry-1.docker.io | head -n 1)"
 sync
 echo 3 > /proc/sys/vm/drop_caches

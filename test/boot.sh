@@ -106,8 +106,9 @@ refuse() { ! grep -q -- "$1" "$log" || fail "$n: the log has '$1'"; }
 on_disk0() { grep -q "/$1/" <<< "$(debugfs -R 'ls -p /' "$part" 2>/dev/null)"; }
 
 probe() { clean | grep -ao "PROBE $1: .*" | tail -n 1 | sed "s/^PROBE $1: //"; }
-# check_probe <OS name>: the probe ran in that OS, on the kernel the memory OS booted, with PID 1
-# from disk 1, no failed unit, and nothing left from the memory OS.
+# check_probe <OS name> [net]: the probe ran in that OS, on the kernel the memory OS booted, with PID 1
+# from disk 1, no failed unit, and nothing left from the memory OS. With "net", the OS also has an
+# address of its own DHCP client, and DNS answers.
 check_probe() {
   local kernel
   kernel=$(clean | grep -ao 'Linux version [^ ]*' | tail -n 1)
@@ -118,7 +119,14 @@ check_probe() {
   [ "$(probe state)" = running ] || fail "$n: the system is '$(probe state)', failed: $(probe failed)"
   [ "$(probe 'other root')" = none ] || fail "$n: processes in another root: $(probe 'other root')"
   [ "$(probe 'deleted exe')" = 0 ] || fail "$n: processes run a deleted program"
-  echo "PROBE $1: $(probe os) | $(probe kernel) | $(probe pid1) | $(probe state) | $(probe root) | $(probe modules) | $(probe modprobe) | $(probe net) | $(probe mem)"
+  if [ "${2:-}" = net ]; then
+    [[ "$(probe net)" = 10.0.2.15* ]] || fail "$n: the OS has no address: $(probe net)"
+    [ -n "$(probe dns)" ] || fail "$n: DNS does not answer in the OS"
+  fi
+  echo "PROBE $1: $(probe os) | $(probe kernel) | $(probe pid1) | $(probe state) | failed: $(probe failed) | $(probe root) | $(probe modules) | $(probe modprobe)"
+  echo "PROBE $1: net: $(probe net) | dns: $(probe dns) | other root: $(probe 'other root') | deleted exe: $(probe 'deleted exe') | $(probe lsm)"
+  echo "PROBE $1: processes: $(probe processes)"
+  echo "PROBE $1: mem: $(probe mem)"
 }
 
 # inject_probe: put the probe on disk 1, for an image that does not have it. The instance was
@@ -148,7 +156,7 @@ local_probe() {
   expect "no install is pending and disk 1 has an OS: booting it by switchroot" "$@" "switching root to the OS on disk 1" \
     "Welcome to .*$os" "$multi_user" "PROBE done"
   refuse "installing"
-  check_probe "$os"
+  check_probe "$os" net
   echo "PASS: a boot without install boots $os on disk 1 by switchroot: $(probe pid1)"
 }
 
@@ -234,7 +242,7 @@ case $1 in
     boot -no-reboot "${disk2[@]}"
     expect "no install is pending and disk 1 has an OS: booting it by switchroot" "$switched" "$running" "DATA: PERSISTENT the data" "PROBE done"
     refuse "installing"
-    check_probe Ubuntu
+    check_probe Ubuntu net
     echo "PASS: next boot without install: the memory OS boots the OS on disk 1 by switchroot, /data is mounted, its file is intact"
     ;;
   2-reboot)
@@ -346,7 +354,7 @@ case $1 in
     [ ! -e $s3/instances/i-11/install ] || fail "install is still in S3"
     on_disk0 memory-os.true || fail "memory-os.true is gone"
     ! on_disk0 target-vmlinuz || fail "disk 0 has target-vmlinuz"
-    check_probe Ubuntu
+    check_probe Ubuntu net
     echo "PASS: install with TRANSITION=switchroot: the OS on disk 1 runs on the kernel of the memory OS, install is deleted, memory-os.true stays"
     echo "MEMORY after switchroot: $(probe mem)"
     local_probe Ubuntu
