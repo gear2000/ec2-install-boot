@@ -428,7 +428,8 @@ case $1 in
     sed -i "s|^STAGE2_IMAGE=.*|STAGE2_IMAGE=$stage2_image|" "$s3/instances/$id/definition.env"
     install_in_stage0
     total=$(clean | grep -ao 'Memory: [0-9]*K/[0-9]*K available' | head -n 1)
-    echo "MEMORY: $total. Lowest MemAvailable during the stage 1 write: $(memwatch 'writing the stage 1 files' 'wrote the stage 1 files') kB," \
+    echo "MEMORY: $total. Lowest MemAvailable before the stage 1 write:" \
+      "$(memwatch "$stage0" 'writing the stage 1 files') kB, during the stage 1 write: $(memwatch 'writing the stage 1 files' 'wrote the stage 1 files') kB," \
       "during the install of stage 2: $(memwatch 'installing ' "installed $stage2_image") kB"
     to_stage2 "nothing is pending in S3"
     echo "PASS: an image of more than 3 GB, more than the RAM, installs and boots"
@@ -438,8 +439,11 @@ case $1 in
     touch "$s3/instances/$id/install"
     hands_over "install is in S3"
     boot
+    # Thousands of tar errors delay the journal's copy of the lines of boot.sh on the console, so
+    # multi-user.target can come before them.
+    wait_log "Reached target multi-user.target"
     expect "$stage0" "installing $stage2_image" "disk 1 (/dev/nvme[0-9]n1) is too small for $stage2_image" \
-      "FAILED, staying in stage 0" "Reached target multi-user.target"
+      "FAILED, staying in stage 0"
     [ -e "$s3/instances/$id/install" ] || fail "install was deleted"
     echo "PASS: an image larger than disk 1 fails and says that disk 1 is too small"
     ;;
