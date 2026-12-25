@@ -52,25 +52,30 @@ mount LABEL=BOOT_CTRL $disk0
 # one with the first EBS device name (sdb before sdc), which EBS keeps in the NVMe identify data.
 # Instance store is skipped. Limit: two-letter names (xvdba) sort before xvdc.
 find_disk1() {
-  local boot others labelled disk signatures blank="" used="" name names=""
+  local boot others disk signatures labelled="" blank="" used="" name names=""
   udevadm settle
   boot=$(lsblk -npo PKNAME "$(blkid -L BOOT_CTRL)")
   [ -n "$boot" ] || die "cannot find the disk of the BOOT_CTRL partition"
   others=$(lsblk -dnpo NAME,TYPE,MODEL |
     awk -v boot="$boot" '$1 ~ /nvme/ && $2 == "disk" && $1 != boot && !/NVMe Instance Storage/ {print $1}')
   [ -n "$others" ] || die "there is no disk 1"
-  # shellcheck disable=SC2086
-  labelled=$(lsblk -dnpo NAME,LABEL $others | awk '$2 == "TARGET_ROOT" {print $1}')
+  for disk in $others; do
+    # Read from the disk, not from udev: udev can miss the mkfs of a try that failed a moment ago.
+    # A plain assignment, so that a failing wipefs stops the script instead of reading as blank.
+    signatures=$(wipefs -n -i -O TYPE,LABEL "$disk")
+    if awk '$2 == "TARGET_ROOT" {found = 1} END {exit !found}' <<< "$signatures"; then
+      labelled+=" $disk"
+    elif [ -z "$signatures" ]; then
+      blank+=" $disk"
+    else
+      used+=" $disk"
+    fi
+  done
   if [ -n "$labelled" ]; then
-    [ "$(wc -l <<< "$labelled")" = 1 ] || die "more than one disk has the label TARGET_ROOT: ${labelled//$'\n'/ }"
-    echo "$labelled"
+    [ "$(wc -w <<< "$labelled")" = 1 ] || die "more than one disk has the label TARGET_ROOT:$labelled"
+    echo "${labelled# }"
     return
   fi
-  for disk in $others; do
-    # A plain assignment, so that a failing wipefs stops the script instead of reading as blank.
-    signatures=$(wipefs -n "$disk")
-    if [ -z "$signatures" ]; then blank+=" $disk"; else used+=" $disk"; fi
-  done
   [ -n "$blank" ] || die "no disk to install on: ${used# } has data and not the label TARGET_ROOT." \
     "It is never wiped. To install on it, wipe it (wipefs -a) or give it the label TARGET_ROOT."
   if [ "$(wc -w <<< "$blank")" = 1 ]; then
