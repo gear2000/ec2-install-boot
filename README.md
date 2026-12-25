@@ -167,6 +167,8 @@ work of the stage 2 image. This is the contract of every stage 2 image:
   [ec2-boot-image-rocky](https://github.com/gear2000/ec2-boot-image-rocky) do it with `stage2-scripts.service`. An image
   built `FROM` them has it too. An image from elsewhere, or an older tag of ours without that unit, must carry the same, or
   `STAGE2_SCRIPTS` does nothing on it.
+- That unit also waits for the mount of `/data` (`After=data.mount`), and another image should do the same. The mount is
+  `nofail`, so the boot does not wait for it. A script that comes first writes to disk 1, and the next install wipes that.
 - A script or a list that you change reaches a machine at its next install, not at its next boot.
 
 ## What each stage does
@@ -540,33 +542,34 @@ credentials.
 
 ## Proven and not proven
 
-Proven on one `t3.small` in ap-northeast-1 on 2026-12-25, with an AMI from `task ami`, three disks (disk 0,
-an empty disk 1, a `PERSISTENT` volume) and the published Rocky 9, Rocky 10 and Ubuntu pairs, every step
-through the CLI of that day and `--reboot`:
-- a new instance stays in stage 0 with SSM; Run Command is root, `sudo` is there;
-- `install` writes both stages, deletes `install` and removes the flag; stage 1 switches root on ENA, and
-  stage 2 runs on the kernel of stage 1 with `/` read-write, `/data` mounted, its own network, DNS, time
-  from `169.254.169.123` and its SSM agent online;
-- a reboot goes through stage 1 only; `hold` stops in stage 0 without touching a disk, also from a stage 2
-  with no network and no SSM; `clear-hold` boots stage 2 again; `install` on a running machine converts
-  Rocky 10 to Ubuntu to Rocky 9; `local` beside `install` boots disk 1 and leaves `install`;
-- a 3.6 GB image from a private ECR repository installs on 2 GB of RAM, MemAvailable never lower than
-  1.1 GB and nothing in `/tmp`.
+Proven on one `t3.small` in ap-northeast-1 on 2026-12-25, with an AMI from `task ami`, three disks (disk 0, disk 1 and a volume
+for `/data`, the last two blank at first) and the published Rocky 9, Rocky 10 and Ubuntu pairs. The published CLI ran with only
+the rights listed above:
+
+- A new instance stays in stage 0 with SSM. Run Command is root. `instance list`, `instance show` and the report say where the
+  machine is and why, here and in every case below. Nobody needed the serial console to operate the machine or to recover it.
+- `install` writes both stages, deletes `install` and removes the flag. Stage 1 switches root on ENA, and stage 2 runs on the
+  kernel of stage 1 with `/` read-write, `/data` mounted, its own network, DNS, time from `169.254.169.123` and its SSM
+  agent online. On a running machine an install converts Rocky 10 to Ubuntu to Rocky 9.
+- A reboot goes through stage 1 only. `hold` stops in stage 0 without touching a disk, `clear-hold` boots stage 2 again, and
+  `local` beside `install` boots disk 1 and leaves `install`.
+- `STAGE0_SCRIPTS`: the three example scripts, in order. `10-prepare-data-disk.sh` formatted the blank volume for `/data` and
+  left the blank disk 1 alone. Stage 0 tells two blank disks apart by their EBS device names.
+- `STAGE2_SCRIPTS`: from S3 onto disk 1, then run as root, sorted, at every boot, after the mount of `/data`. One that fails
+  stops the scripts after it, but not the boot and not the SSM agent.
+- A script or an image tag that does not exist: stage 0 stays, no disk is written, and the report names it. After the repair
+  the install goes through.
+- A stage 2 with no network and no SSM: `instance hold --reboot` reaches stage 0, and `instance install --reboot` repairs it.
+
+Proven that day with an earlier version of this kit: a 3.6 GB image from a private ECR repository installs on 2 GB of RAM,
+MemAvailable never lower than 1.1 GB and nothing in `/tmp`.
 
 Not proven:
-- What came after that day ran in QEMU and against the fake of AWS only, never on EC2: the report, `STAGE0_SCRIPTS` and
-  `STAGE2_SCRIPTS`, the lookup of both images before an install, the wipe of disk 1 at the first bytes of its image, the
-  shorter wait for the network in stage 0 and stage 1, the memory OS without the drivers it never uses, and the commands `check`,
-  `script`, `instance list` and `instance reboot`. Before a fleet uses them, run `instance list`, `instance show`,
-  `instance hold --reboot`, `instance clear-hold --reboot` and `instance install --reboot` once on EC2, the last one with scripts.
-- `STAGE2_SCRIPTS` from S3 to the run in stage 2. The test here installs them and checks the files on disk 1. That an image
-  runs such files is tested in the boot image repositories.
-- The example `10-prepare-data-disk.sh` on a real EBS volume. QEMU has no EBS device names.
 - Instance types other than `t3.small`, and regions other than ap-northeast-1.
-- `TRANSITION=kexec` on EC2. It ran in QEMU only.
+- More than one instance at a time. That the CLI refuses several IDs without `--yes` is tested against the fake only.
+- `TRANSITION=kexec` on EC2, and an S3 or a registry that cannot be reached. Both ran in QEMU only.
 - A switch root that PID 1 accepts and then fails is not handed over. A switch root that `switch-root.sh` or
   PID 1 refuses is.
-- Finding disk 1 by EBS device name among more than one blank disk. The EC2 run had one blank disk.
 - An interactive Session Manager shell. Run Command only.
 - The CLI on macOS and on arm64. It is built, and nobody has run it.
 
