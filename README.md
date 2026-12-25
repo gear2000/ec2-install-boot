@@ -253,7 +253,8 @@ where the machine is and what its next boot does.
 - `NOW=stage 0 runs`, with new lines at every look: a registry or S3 cannot be reached. It goes on by itself.
 - Many machines stopped in stage 0 at once: `ec2-install-boot check`. It names the file with the mistake.
 - The machine cycles between stage 1 and stage 0: `ec2-install-boot instance hold i-0abc123`. Stage 0 stays at its next pass.
-- No report and no SSM after a reboot: stage 1 itself does not boot. Rebuild the machine from the AMI.
+- No SSM 10 minutes after a reboot: `ec2-install-boot instance hold i-0abc123 --reboot`. If no new report comes 10
+  minutes after that either, stage 1 itself does not boot: rebuild the machine from the AMI.
 
 ## The CLI
 
@@ -374,7 +375,7 @@ What the commands promise:
 |---|---|
 | `stage 0 runs` | It installs, or tries again. `instance show` has the last lines. |
 | `stage 0 stays` | It waits for you. `instance show` says why. |
-| `left stage 0` | It rebooted into stage 1. When the time of the last SSM ping is later than that, stage 2 is up. |
+| `left stage 0` | It rebooted into stage 1. When the last SSM ping is more than a minute later than that, stage 2 is up. |
 | `has not reached stage 0 yet` | `hold` or `install` is set, and stage 0 has not seen it: reboot the instance, or wait. |
 | `unknown: no report` | The instance has never booted a stage 0 that writes reports, or has no right to write one. |
 
@@ -384,7 +385,10 @@ say which of them runs.
 Rules for a fleet:
 
 - Try a new pair of images on one machine first, with `instance set` and `instance install --reboot`. Then change the definition.
+- The same for `TRANSITION`. It needs no install: a change in a definition acts at the next reboot of every machine that uses it.
 - Set both images in the same file, from the same build. `check` warns about a mixed pair.
+- Stage 0 reads the files once, when it starts. An image that is set while it installs is not the one it installs: the report has
+  the line `installed <image>`. Run `instance install --reboot` again if that is the old one.
 - Install a fleet from a private ECR repository, with commit tags. Docker Hub limits the pulls of one IP address,
   and every install is two pulls.
 - Put `hold` on both machines before you attach the disk 1 of one to the other. Its label says that it may be wiped.

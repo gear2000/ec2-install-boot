@@ -352,8 +352,9 @@ pair_case() {
 }
 
 memwatch() {  # memwatch <from> <to>: the lowest MemAvailable in kB between two lines of the log
+  # Other output can cut into a line of the console, so only a whole "MEMWATCH MemAvailable: <number> kB" counts.
   clean | awk -v from="$1" -v to="$2" 'index($0, from) {on = 1}
-    on && /MEMWATCH MemAvailable:/ {v = $(NF - 1) + 0; if (min == "" || v < min) min = v}
+    on && match($0, /MEMWATCH MemAvailable: +[0-9]+ kB/) {v = substr($0, RSTART + 22, RLENGTH - 25) + 0; if (min == "" || v < min) min = v}
     on && index($0, to) {exit} END {print min}'
 }
 

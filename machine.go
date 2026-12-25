@@ -197,7 +197,7 @@ func (m machine) now() (string, time.Time) {
 const (
 	nextHold    = "hold"         // stage 0 stays and touches no disk
 	nextInstall = "install"      // stage 0 wipes disk 1 and installs
-	nextStage2  = "stage2"       // stage 2 boots, or stage 0 stays when disk 0 has no stage 1
+	nextStage2  = "stage2"       // stage 2 boots. The bucket cannot tell when stage 0 stays for what is on disk 0
 	nextFails   = "stage0-fails" // stage 0 stays and says why
 )
 
@@ -234,7 +234,7 @@ func (m machine) next() (word, sentence string) {
 		return nextFails, "stage 0 stays and says why: " + m.noScript
 	}
 	return nextStage2, "stage 0 " + script + "boots stage 1, and stage 2 boots by " + transition + why +
-		". Without a stage 1 on disk 0, stage 0 stays"
+		". Stage 0 stays when disk 0 has no stage 1, and once to say why stage 1 failed"
 }
 
 // with is the machine after a file is set or removed.
