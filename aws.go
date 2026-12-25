@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -28,58 +27,39 @@ func newBucket(cfg aws.Config, name string) bucket {
 	})}
 }
 
-func (b bucket) get(ctx context.Context, key string) ([]byte, bool, error) {
+// object is one version of a file in the bucket, or the fact that there is none.
+type object struct {
+	data  []byte
+	found bool
+	etag  string
+}
+
+func (b bucket) read(ctx context.Context, key string) (object, error) {
 	out, err := b.client.GetObject(ctx, &s3.GetObjectInput{Bucket: &b.name, Key: &key})
 	var missing *types.NoSuchKey
 	if errors.As(err, &missing) {
-		return nil, false, nil
+		return object{}, nil
 	}
 	if err != nil {
-		return nil, false, fmt.Errorf("read s3://%s/%s: %w", b.name, key, err)
+		return object{}, fmt.Errorf("read s3://%s/%s: %w", b.name, key, err)
 	}
 	defer out.Body.Close()
 	data, err := io.ReadAll(out.Body)
 	if err != nil {
-		return nil, false, fmt.Errorf("read s3://%s/%s: %w", b.name, key, err)
+		return object{}, fmt.Errorf("read s3://%s/%s: %w", b.name, key, err)
 	}
-	return data, true, nil
+	return object{data, true, aws.ToString(out.ETag)}, nil
 }
 
-func (b bucket) put(ctx context.Context, key string, data []byte) error {
-	_, err := b.client.PutObject(ctx, &s3.PutObjectInput{Bucket: &b.name, Key: &key, Body: bytes.NewReader(data)})
-	if err != nil {
-		return fmt.Errorf("write s3://%s/%s: %w", b.name, key, err)
-	}
-	return nil
-}
-
-func (b bucket) delete(ctx context.Context, key string) error {
-	_, err := b.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &b.name, Key: &key})
-	if err != nil {
-		return fmt.Errorf("delete s3://%s/%s: %w", b.name, key, err)
-	}
-	return nil
-}
-
-func (b bucket) list(ctx context.Context, prefix string) ([]string, error) {
-	var keys []string
-	pages := s3.NewListObjectsV2Paginator(b.client, &s3.ListObjectsV2Input{Bucket: &b.name, Prefix: &prefix})
-	for pages.HasMorePages() {
-		page, err := pages.NextPage(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("list s3://%s/%s: %w", b.name, prefix, err)
-		}
-		for _, o := range page.Contents {
-			keys = append(keys, *o.Key)
-		}
-	}
-	return keys, nil
+func (b bucket) get(ctx context.Context, key string) (data []byte, found bool, err error) {
+	o, err := b.read(ctx, key)
+	return o.data, o.found, err
 }
 
 // thisInstance is what the metadata service says about the instance this program runs on.
 type thisInstance struct {
 	id, group string
-	store     store
+	bucket    bucket
 }
 
 // openThisInstance takes the credentials from the instance role, and the bucket from the tags.
@@ -104,7 +84,7 @@ func openThisInstance(ctx context.Context) (thisInstance, error) {
 	if !found || name == "" {
 		return t, errors.New("the instance metadata has no tag ec2-install-boot-bucket: set the tag, and allow tags in instance metadata")
 	}
-	t.store = newBucket(cfg, name)
+	t.bucket = newBucket(cfg, name)
 	return t, nil
 }
 

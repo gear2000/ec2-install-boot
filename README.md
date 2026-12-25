@@ -2,7 +2,8 @@
 
 Every boot of an EC2 instance lands in an OS that runs from RAM and reads S3 to learn what to do. That
 memory OS is the remote boot loader of the machine. To recover a machine, put a file in S3 and reboot
-it with the EC2 reboot call.
+it with the EC2 reboot call. You never need the serial console: the memory OS writes what it does into S3,
+and it has the SSM agent.
 
 ## The three stages
 
@@ -46,13 +47,14 @@ ec2-install-boot-group-id  = web        (optional)
 
 ```
 my-bucket/
-├─ definitions/<name>/definition.env, rc.local (optional)      default/ is the fallback
+├─ definitions/<name>/definition.env      what a group of machines installs. default/ is the fallback
+├─ scripts/<name>                         scripts for stage 0, which a definition.env names
 └─ instances/<instance id>/
-   ├─ definition.env   (optional)
-   ├─ rc.local         (optional; runs in stage 0 only)
+   ├─ definition.env   (optional) what is different for this machine
    ├─ hold             (empty file; only the operator deletes it)
    ├─ local            (empty file; only the operator deletes it)
-   └─ install          (empty file; stage 0 deletes it after a successful install)
+   ├─ install          (empty file; stage 0 deletes it after a successful install)
+   └─ report           (stage 0 writes it: what it does, and why)
 ```
 
 | File | What the machine does |
@@ -64,13 +66,14 @@ my-bucket/
 
 Precedence, always: `hold`, `local`, `install`.
 
-`definition.env`:
+`definition.env` is text. Nothing runs it:
 
 ```
 STAGE1_IMAGE=docker.io/config0/ec2-boot-image-rocky:10-stage1    OCI image of the stage 1 kernel and initramfs
 STAGE2_IMAGE=docker.io/config0/ec2-boot-image-rocky:10           OCI image of the full OS for disk 1
 TRANSITION=switchroot                                            the default. kexec for a stage 2 whose
                                                                  kernel differs from that of stage 1
+STAGE0_SCRIPT=wipe-cache.sh                                      optional: stage 0 runs scripts/wipe-cache.sh first
 ```
 
 Each key is looked up on its own, in this order. The first file that has the key gives it:
@@ -81,22 +84,31 @@ Each key is looked up on its own, in this order. The first file that has the key
 3. `definitions/default/definition.env`
 
 A mistake in any of these files is an error, never a reason to try the next file: a line without `=`, a
-`TRANSITION` other than `switchroot` and `kexec`, `DEFINITION` in a definition. An unknown key is ignored
-with a warning. A missing `STAGE1_IMAGE` or `STAGE2_IMAGE` fails only an install.
+`TRANSITION` other than `switchroot` and `kexec`, `DEFINITION` in a definition. So a mistake in `default`
+stops every machine that boots without `hold`. `ec2-install-boot check` finds it. An unknown key is ignored with
+a warning. A missing `STAGE1_IMAGE` or `STAGE2_IMAGE` fails only an install.
 
-`rc.local`: the first one in the folder of the instance, of its `DEFINITION` or else of its group-id,
-and `definitions/default/`. It runs in stage 0, and only there: as root, after `hold` is checked, in
-place of the script of stage 0, so with an `rc.local` stage 0 does not install and does not boot stage 1
-by itself. Stage 1 and stage 2 never run it. It can use `ec2-install-boot self` and `ec2-install-boot export`.
+### A script for stage 0
+
+- `STAGE0_SCRIPT=<name>` in any `definition.env` names `scripts/<name>` in the bucket. It is looked up like
+  every other key, so a script for one machine is a line in the file of that instance.
+- It runs only in stage 0: as root, after `hold` is checked and before anything else, once in each boot of
+  stage 0. Stage 1 and stage 2 never run it.
+- When it ends with 0, stage 0 goes on: it installs, or boots stage 1.
+- When it ends with anything else, or is not in the bucket, stage 0 writes nothing and stays. The report has
+  the last lines it printed.
+- It can use `ec2-install-boot self`, `lookup` and `export`, and every tool of stage 0. It can also take over: a script
+  that reboots the machine is the last thing that runs.
 
 ## What each stage does
 
 ```
-Stage 0 boots (/stage0.true exists) and reads S3:
+Stage 0 boots (/stage0.true exists), says so in its report, and reads S3:
 ├─ hold          stay in memory with SSM, touch no disk, keep the flag.
-├─ else rc.local run it in place of the rest.
-├─ else install (and no local)
-│                STAGE1_IMAGE or STAGE2_IMAGE missing: error, stay, write nothing.
+├─ STAGE0_SCRIPT run it. If it fails: stay.
+├─ install (and no local)
+│                Look up STAGE1_IMAGE and STAGE2_IMAGE in their registries, and find disk 1. If an image or
+│                the disk is missing: stay, write nothing.
 │                Write the stage 1 kernel and initramfs to disk 0 beside the old ones, sync, check them
 │                against stage1.sha256 as read back from the disk, and rename them; stage1-vmlinuz last.
 │                Wipe disk 1 and unpack STAGE2_IMAGE onto it. Delete install. Remove /stage0.true. Reboot.
@@ -114,20 +126,27 @@ Stage 1 boots (/stage0.true missing) and reads S3:
 What stage 1 cannot do itself hands over to stage 0:
 
 - Disk 1 has no OS: no disk labelled `TARGET_ROOT`, no `/etc/ec2-install-boot.installed` on it (stage 0 writes that
-  file last), or no `/sbin/init` and `/usr/lib/systemd/systemd`. Also a switch root that fails. Stage 1
-  writes the reason into `/stage0.true`. Stage 0 then says it on the serial console, empties the flag and
-  stays: a reboot tries stage 1 again, and `install` installs again.
+  file last), or no `/sbin/init` and `/usr/lib/systemd/systemd`. Also a mistake in a `definition.env`, and a switch root
+  that fails. Stage 1 writes the reason into `/stage0.true`. Stage 0 then says it in its report, empties the
+  flag and stays: a reboot tries stage 1 again, and `install` installs again.
 - The metadata service or S3 cannot be reached for 5 minutes. The flag is empty, and stage 0 boots stage 1
   again once S3 answers.
 
 If the metadata service, S3 or the registry cannot be reached (a network error, a time out, a download that
-breaks off, or an answer 5xx), the script says so on the serial console and runs again every 10 seconds.
-After 5 minutes stage 0 reboots, into stage 0 again, and stage 1 hands over to stage 0. Every other failure
-in stage 0, such as a wrong definition, missing rights or an image without an init, stops the script at
-once: the instance stays in stage 0, the serial console says why, and `install` stays in S3.
+breaks off, an answer 5xx, or 429: the pull limit is used up), the script says so and runs again every 10
+seconds. After 5 minutes stage 0 reboots, into stage 0 again, and stage 1 hands over to stage 0. Every other
+failure in stage 0, such as a wrong definition, missing rights or an image without an init, stops the script at
+once: the instance stays in stage 0, the report says why, and `install` stays in S3.
 
 A stage 1 image that does not boot cannot be recovered from S3: GRUB has no fallback. Rebuild the machine
 from the AMI.
+
+### The report
+
+`instances/<instance id>/report` has one line `<time> <commit of stage 0> <word>` and then the last 10 lines that the
+boot service printed. The word is `runs` (stage 0 has started, or tries again), `stays` (it waits for you) or
+`left` (it reboots into stage 1). A report that cannot be written never stops a boot. Stage 1 and stage 2 write
+none. `ec2-install-boot instance show` reads it.
 
 ### The switch root
 
@@ -195,7 +214,8 @@ for amd64.
 
 The instance role, on a bucket in the region of the instance. Stage 0 and stage 1 use the same role:
 
-- `s3:GetObject` on `definitions/*` and `instances/*`
+- `s3:GetObject` on `definitions/*`, `scripts/*` and `instances/*`
+- `s3:PutObject` on `instances/*/report`
 - `s3:DeleteObject` on `instances/*/install`
 - `s3:ListBucket` on the bucket. Without it S3 answers "access denied" for a missing file, and the boot stops there.
 - for an image in a private ECR repository: `ecr:GetAuthorizationToken` on `*`, and `ecr:BatchGetImage` and
@@ -204,84 +224,201 @@ The instance role, on a bucket in the region of the instance. Stage 0 and stage 
 
 "Allow tags in instance metadata" must be on. The instance needs 2 GB of RAM.
 
+Whoever may write `scripts/*` and a `definition.env` is root on the machines.
+
 The operator who runs the CLI:
 
-- `s3:GetObject`, `s3:PutObject` and `s3:DeleteObject` on `definitions/*` and `instances/*`, and `s3:ListBucket` on the bucket
-- `ec2:RebootInstances` on the instances, for `--reboot`
+- `s3:GetObject`, `s3:PutObject` and `s3:DeleteObject` on `definitions/*`, `scripts/*` and `instances/*`, and
+  `s3:ListBucket` on the bucket
+- `ec2:DescribeInstances`, to read the tags and the state of the instances
+- `ec2:RebootInstances` on the instances, for `--reboot` and `instance reboot`
+- `ssm:DescribeInstanceInformation`, optional: without it the columns `SSM` say `not read`
+- for `check` and `instance install` with an image in a private ECR repository, the same `ecr` rights as the role. Without
+  them the image is reported as not checked.
+
+Turn on versioning of the bucket. It is the undo for every file that is changed or deleted.
 
 ## Recover a broken machine
 
-Every reboot goes through stage 1 or stage 0, and both read S3 first. So:
+Every reboot goes through stage 1 or stage 0, and both read S3 first. `ec2-install-boot instance show i-0abc123` says
+where the machine is and what its next boot does.
 
 - Stage 2 does not come up, or does not answer: `ec2-install-boot instance install i-0abc123 --reboot`.
   Stage 1 hands over to stage 0, which installs both stages again.
 - To look at the machine without touching its disks: `ec2-install-boot instance hold i-0abc123 --reboot`, then
   SSM into stage 0. `ec2-install-boot instance clear-hold i-0abc123 --reboot` boots stage 2 again.
-- The machine sits in stage 0 and the serial console says that stage 1 could not boot stage 2: install again,
-  as above.
+- `NOW=stage 0 stays`, and the report says that stage 1 could not boot stage 2: install again, as above. After a
+  repair of the files in S3, `ec2-install-boot instance reboot i-0abc123` twice does it too: the first reboot only takes
+  the reason away.
+- `NOW=stage 0 runs`, with new lines at every look: a registry or S3 cannot be reached. It goes on by itself.
+- Many machines stopped in stage 0 at once: `ec2-install-boot check`. It names the file with the mistake.
 - The machine cycles between stage 1 and stage 0: `ec2-install-boot instance hold i-0abc123`. Stage 0 stays at its next pass.
-- Stage 1 itself does not boot (the serial console stops in GRUB or the kernel): rebuild the machine from the AMI.
+- No report and no SSM after a reboot: stage 1 itself does not boot. Rebuild the machine from the AMI.
 
 ## The CLI
 
-`ec2-install-boot` uses your normal AWS credentials and region. The bucket comes from `--bucket` or
-`EC2_INSTALL_BOOT_BUCKET`.
+`ec2-install-boot` writes the files above, and checks them first. It is one static program. Take it out of its image:
 
 ```
-ec2-install-boot definition list
-ec2-install-boot definition set web --stage1-image docker.io/config0/ec2-boot-image-rocky:<commit>-10-stage1 \
-                                    --stage2-image docker.io/config0/ec2-boot-image-rocky:<commit>-10
-ec2-install-boot definition set web --transition kexec       # the other keys stay
-ec2-install-boot definition set web --transition=            # an empty value removes the key
-ec2-install-boot definition show web
-ec2-install-boot definition delete web
-ec2-install-boot definition set-rc-local web ./rc.local
-ec2-install-boot definition delete-rc-local web
-
-ec2-install-boot instance set i-0abc123 --definition web
-ec2-install-boot instance set i-0abc123 --stage2-image docker.io/me/my-os:2
-ec2-install-boot instance show i-0abc123 --group-id web
-ec2-install-boot instance hold i-0abc123 [--reboot]
-ec2-install-boot instance clear-hold i-0abc123 [--reboot]
-ec2-install-boot instance local i-0abc123 [--reboot]
-ec2-install-boot instance clear-local i-0abc123 [--reboot]
-ec2-install-boot instance install i-0abc123 [--reboot]
-ec2-install-boot instance clear-install i-0abc123 [--reboot]
-ec2-install-boot instance delete i-0abc123
-ec2-install-boot instance set-rc-local i-0abc123 ./rc.local
-ec2-install-boot instance delete-rc-local i-0abc123
+id=$(docker create --platform linux/amd64 docker.io/config0/ec2-install-boot:cli) && docker cp "$id":/ec2-install-boot . && docker rm "$id"
 ```
 
-`--reboot` reboots the instance with EC2 RebootInstances after the file is written or deleted.
-`definition delete` and `instance delete` delete the whole folder.
+or, with [crane](https://github.com/google/go-containerregistry/tree/main/cmd/crane) in place of Docker:
 
-`instance show` prints `HOLD`, `LOCAL` and `INSTALL`, each key with the file it comes from (`STAGE1_IMAGE_FROM`
-and so on), and what the next boot does. It cannot read the tags of the instance, so give it the group with
-`--group-id`, and it cannot see disk 0. `NEXT_BOOT` is for a machine that runs stage 2, so that GRUB boots
-stage 1. `NEXT_BOOT_IN_STAGE0` is for a machine that is in stage 0.
+```
+crane export docker.io/config0/ec2-install-boot:cli - | tar -xf - ec2-install-boot
+```
+
+That file is for linux/amd64, the only one that the GitHub Action runs. The image also has
+`/ec2-install-boot-linux-arm64` and `/ec2-install-boot-darwin-arm64`. The tag `cli` moves. Automation uses `<commit>-cli`,
+with the commit of the AMI.
+
+The image also runs by itself. It sees no files of yours, so an AWS profile and `script set` need the program above:
+
+```
+docker run --rm -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN -e AWS_REGION \
+  -e EC2_INSTALL_BOOT_BUCKET docker.io/config0/ec2-install-boot:cli instance list
+```
+
+```
+usage: ec2-install-boot COMMAND [--bucket BUCKET]
+
+The bucket can also come from EC2_INSTALL_BOOT_BUCKET, the region and the credentials from the usual AWS
+settings, such as AWS_REGION and AWS_PROFILE. COMMAND --help prints the lines of one command.
+--reboot reboots each instance with EC2 after its file is written.
+--yes goes on after a warning. Without it, a command that needs it prints the warning and stops.
+
+  check [--json]
+      Read the whole bucket, EC2 and the registries, and print each mistake and what to do.
+      Exit 1 when there is an error.
+  definition list [--json]
+  definition show NAME [--json]
+      Each key an instance with this definition gets, and the file it comes from.
+  definition create NAME [--stage0-script NAME] [--stage1-image IMAGE] [--stage2-image IMAGE] [--transition switchroot|kexec]
+  definition set NAME [--stage0-script NAME] [--stage1-image IMAGE] [--stage2-image IMAGE] [--transition switchroot|kexec]
+      Change the keys given and keep the others. An empty value removes a key: --transition=
+  definition delete NAME
+      Refused while an instance uses it.
+  script list [--json]
+  script show NAME
+      The script itself, on stdout.
+  script set NAME FILE [--yes]
+      Upload FILE as scripts/NAME, for STAGE0_SCRIPT. --yes replaces a script with other content.
+  script delete NAME
+      Refused while a definition or an instance names it.
+  instance list [--definition NAME] [--ids] [--json]
+      The instances of this bucket, where each one is, and what is wrong with it.
+      --definition: only those that use NAME. --ids: only the IDs of those that run.
+  instance show ID [--json]
+      What is set, where each key comes from, where the instance is and what its next boot does.
+  instance set ID... [--definition NAME] [--stage0-script NAME] [--stage1-image IMAGE] [--stage2-image IMAGE] [--transition switchroot|kexec]
+      Change the keys given for these instances only. An empty value removes a key.
+  instance install ID... [--reboot] [--yes]
+      The next boot wipes disk 1 and installs stage 1 and stage 2.
+  instance clear-install ID... [--reboot] [--yes]
+  instance hold ID... [--reboot] [--yes]
+      The next boot stays in stage 0, with SSM, and touches no disk.
+  instance clear-hold ID... [--reboot] [--yes]
+  instance local ID... [--reboot] [--yes]
+      The next boots boot stage 2, also with install there.
+  instance clear-local ID... [--reboot] [--yes]
+  instance reboot ID... [--yes]
+  instance forget ID...
+      Delete the folder of an instance that is gone. It does not terminate anything.
+  version
+      The commit this program was built from.
+
+On the instance, with the bucket from its tags:
+
+  self show
+      What S3 says about this instance, for the boot scripts.
+  self get KEY
+      Write an object of the bucket to stdout.
+  self delete KEY
+      Delete an object of the bucket.
+  self report runs|stays|left
+      Write instances/<id>/report, with the last lines of the boot service.
+  lookup IMAGE...
+      Fail when a registry does not have one of the images.
+  export IMAGE
+      Write the files of an OCI image to stdout, as tar.
+```
+
+The first machine, and then a group of them:
+
+```
+export EC2_INSTALL_BOOT_BUCKET=my-bucket AWS_REGION=eu-west-1
+ec2-install-boot definition create web --stage1-image docker.io/config0/ec2-boot-image-rocky:<commit>-10-stage1 \
+                                       --stage2-image docker.io/config0/ec2-boot-image-rocky:<commit>-10
+ec2-install-boot instance install i-0abc123 --reboot
+ec2-install-boot instance show i-0abc123
+ec2-install-boot instance install $(ec2-install-boot instance list --definition web --ids) --reboot --yes
+```
+
+What the commands promise:
+
+- Only `instance install` lets a machine wipe disk 1. `clear-hold`, `clear-local` and `reboot` stop when an `install` is
+  still there, and say so.
+- `hold`, `local` and `clear-install` write first and look afterwards: nothing keeps you from stopping a machine.
+- Every other command that can wipe or reboot checks all instances, both images and the right to reboot before
+  its first write. Then it goes from one instance to the next. If one fails, it names those that are left.
+- `--yes` is needed to install or reboot more than one instance, to let an older `install` run, to reboot an instance
+  that is on hold, and to replace a script.
+- A `definition.env` that somebody else changed in the meantime is not overwritten.
+- `--json` has the same names as the text. `null` means that it could not be read.
+- The exit status is 0, or 1 for an error or a refusal.
+
+`NOW` in `instance list` and `instance show` comes from the report of stage 0:
+
+| `NOW` | What it means |
+|---|---|
+| `stage 0 runs` | It installs, or tries again. `instance show` has the last lines. |
+| `stage 0 stays` | It waits for you. `instance show` says why. |
+| `left stage 0` | It rebooted into stage 1. When the time of the last SSM ping is later than that, stage 2 is up. |
+| `has not reached stage 0 yet` | `hold` or `install` is set, and stage 0 has not seen it: reboot the instance, or wait. |
+| `unknown: no report` | The instance has never booted a stage 0 that writes reports, or has no right to write one. |
+
+`SSM` is `Online`, `ConnectionLost` or `not registered`. The agent runs in stage 0 and in stage 2, so `Online` alone does not
+say which of them runs.
+
+Rules for a fleet:
+
+- Try a new pair of images on one machine first, with `instance set` and `instance install --reboot`. Then change the definition.
+- Set both images in the same file, from the same build. `check` warns about a mixed pair.
+- Install a fleet from a private ECR repository, with commit tags. Docker Hub limits the pulls of one IP address,
+  and every install is two pulls.
+- Put `hold` on both machines before you attach the disk 1 of one to the other. Its label says that it may be wiped.
 
 ## Build and test
 
 ```
 task build   # writes out/vmlinuz, out/initrd.img, out/disk.raw (stage 0 and the flag) and out/ec2-install-boot
-task test    # runs the unit tests, then boots disk.raw in QEMU through the three stages, with fakes of
-             # the metadata service, S3 and a registry
+task test    # runs the unit tests, tries the image of the CLI, then boots disk.raw in QEMU through the
+             # three stages, with a fake of the metadata service, S3, EC2 and SSM, and a registry
+task unit    # the unit tests: every command of the CLI against that same fake
 task qemu CASES="2 11"     # only some of the QEMU cases, by number (see test/boot.sh)
 task stage1 BASE=docker.io/config0/ec2-boot-image-rocky:<commit>-10 TAG=my-stage1   # a stage 1 image
 ```
 
 The QEMU test builds stage 1 of Ubuntu, Rocky 9 and Rocky 10 from boot images pinned by commit tag in the
-Taskfile, and installs the same images as stage 2, pulled from Docker Hub by the instance itself.
+Taskfile, and installs the same images as stage 2, pulled from Docker Hub by the instance itself. It drives the
+machines with the CLI, and compares what `instance show` says about the next boot with what the machine does.
+The fake gives the instance and the operator only the rights listed above.
 
-The GitHub Action does both, and on `main` it pushes the OCI image of stage 0 as `latest` and `<commit>`, and
-`vmlinuz`, `initrd.img` and `disk.raw` alone as `disk` and `<commit>-disk`.
+The GitHub Action does both, and on `main` it pushes to Docker Hub:
+
+| Tag | What |
+|---|---|
+| `latest`, `<commit>` | stage 0 as an OCI image |
+| `disk`, `<commit>-disk` | `vmlinuz`, `initrd.img` and `disk.raw` alone |
+| `cli`, `<commit>-cli` | the CLI |
 
 To copy a public image into a private ECR repository, with Docker and AWS credentials in the environment:
 
 ```
 task copy-to-ecr SRC=docker.io/config0/ec2-boot-image-ubuntu:latest DST=<account>.dkr.ecr.<region>.amazonaws.com/<repository>:latest
 task big-to-ecr SRC=... DST=...   # the same with 3 GB of random data added, to test an image larger than the RAM
-task cli -- instance show i-0abc123 --group-id web   # runs out/ec2-install-boot
+task cli -- instance show i-0abc123   # runs out/ec2-install-boot
 ```
 
 ## Make the AMI
@@ -313,7 +450,7 @@ credentials.
 
 Proven on one `t3.small` in ap-northeast-1 on 2026-12-25, with an AMI from `task ami`, three disks (disk 0,
 an empty disk 1, a `PERSISTENT` volume) and the published Rocky 9, Rocky 10 and Ubuntu pairs, every step
-through the CLI and `--reboot`:
+through the CLI of that day and `--reboot`:
 - a new instance stays in stage 0 with SSM; Run Command is root, `sudo` is there;
 - `install` writes both stages, deletes `install` and removes the flag; stage 1 switches root on ENA, and
   stage 2 runs on the kernel of stage 1 with `/` read-write, `/data` mounted, its own network, DNS, time
@@ -321,16 +458,20 @@ through the CLI and `--reboot`:
 - a reboot goes through stage 1 only; `hold` stops in stage 0 without touching a disk, also from a stage 2
   with no network and no SSM; `clear-hold` boots stage 2 again; `install` on a running machine converts
   Rocky 10 to Ubuntu to Rocky 9; `local` beside `install` boots disk 1 and leaves `install`;
-- an `rc.local` runs as root in stage 0;
 - a 3.6 GB image from a private ECR repository installs on 2 GB of RAM, MemAvailable never lower than
   1.1 GB and nothing in `/tmp`.
 
 Not proven:
+- What came after that day ran in QEMU and against the fake of AWS only, never on EC2: the report, `STAGE0_SCRIPT`,
+  the lookup of both images before an install, and the commands `check`, `script`, `instance list` and
+  `instance reboot`. Before a fleet uses them, run `instance list`, `instance show`, `instance hold --reboot`, `instance clear-hold --reboot`
+  and `instance install --reboot` once on EC2.
 - Instance types other than `t3.small`, and regions other than ap-northeast-1.
 - `TRANSITION=kexec` on EC2. It ran in QEMU only.
 - A switch root that PID 1 accepts and then fails is not handed over. A switch root that `switch-root.sh` or
   PID 1 refuses is.
 - Finding disk 1 by EBS device name among more than one blank disk. The EC2 run had one blank disk.
 - An interactive Session Manager shell. Run Command only.
+- The CLI on macOS and on arm64. It is built, and nobody has run it.
 
 License: Apache License 2.0, see [LICENSE](LICENSE).

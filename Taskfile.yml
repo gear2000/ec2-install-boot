@@ -2,6 +2,9 @@ version: '3'
 
 vars:
   IMAGE: docker.io/config0/ec2-install-boot
+  # What "ec2-install-boot version" and the reports of stage 0 say.
+  COMMIT:
+    sh: git describe --always --dirty --abbrev=40 --exclude='*'
   # The boot images that the QEMU test builds stage 1 from and installs as stage 2: commit tags on
   # Docker Hub, so that both come from the same image.
   ROCKY: docker.io/config0/ec2-boot-image-rocky:dae18f4c207b46689944909bc0f13656e42b47f4
@@ -11,13 +14,13 @@ tasks:
   build:
     desc: Build out/vmlinuz, out/initrd.img, out/disk.raw (stage 0, the flag, no stage 1) and the CLI out/ec2-install-boot
     cmds:
-      - docker build --target boot --output type=local,dest=out .
+      - docker build --build-arg COMMIT={{.COMMIT}} --target boot --output type=local,dest=out .
 
   test:
-    desc: Run the Go unit tests, then boot out/disk.raw in QEMU. JOBS is the number of machines at a time
+    desc: Run the Go unit tests, try the image of the CLI, then boot out/disk.raw in QEMU. JOBS is the number of machines at a time
+    deps: [unit, cli-image, images]
     cmds:
-      - task: unit
-      - task: qemu
+      - task: boot
 
   tidy:
     desc: Make go.mod and go.sum match the imports, with Go in Docker
@@ -39,20 +42,58 @@ tasks:
       - docker build --progress plain --target unit --output type=cacheonly .
 
   qemu:
-    desc: Boot out/disk.raw in QEMU through the three stages, with a fake metadata service, S3 and registry. CASES picks cases by number, such as "1 11"
+    desc: Boot out/disk.raw in QEMU through the three stages, with a fake of AWS and a registry. CASES picks cases by number, such as "1 11"
+    deps: [images]
     cmds:
+      - task: boot
+
+  # The images of the QEMU test, side by side.
+  images:
+    deps:
       - task: stage1
         vars: {BASE: '{{.ROCKY}}-10', TAG: stage1-rocky10}
       - task: stage1
         vars: {BASE: '{{.ROCKY}}-9', TAG: stage1-rocky9}
       - task: stage1
         vars: {BASE: '{{.UBUNTU}}', TAG: stage1-ubuntu}
+      - nokernel
+      - docker-test
+
+  nokernel:
+    cmds:
+      - mkdir -p out/images
       - docker build -q -t nokernel -f test/nokernel/Dockerfile test
       - docker save -o out/images/nokernel.tar nokernel
+
+  docker-test:
+    cmds:
       - docker build -q -f Dockerfile.test -t ec2-install-boot-test .
+
+  # NET_ADMIN: the test gives itself the address under which the machines reach the fakes.
+  boot:
+    cmds:
       - >-
-        docker run --rm --device /dev/kvm -e JOBS -e CASES -e ROCKY={{.ROCKY}} -e UBUNTU={{.UBUNTU}}
+        docker run --rm --device /dev/kvm --cap-add NET_ADMIN -e JOBS -e CASES -e ROCKY={{.ROCKY}} -e UBUNTU={{.UBUNTU}}
         -v "{{.ROOT_DIR}}/out:/out:ro" ec2-install-boot-test
+
+  cli-image:
+    desc: Build the image of the CLI as the local image ec2-install-boot-cli, and try it
+    cmds:
+      - docker build -q --build-arg COMMIT={{.COMMIT}} --target cli-image -t ec2-install-boot-cli .
+      - task: cli-try
+        vars: {CLI: ec2-install-boot-cli}
+
+  # The export needs the CA bundle in the image, and no AWS credentials.
+  cli-try:
+    desc: Take the CLI out of its image CLI as the README says and run it, and run the image itself
+    requires:
+      vars: [CLI]
+    cmds:
+      - mkdir -p out/cli
+      - id=$(docker create --platform linux/amd64 {{.CLI}}) && docker cp "$id":/ec2-install-boot out/cli/ && docker rm "$id"
+      - out/cli/ec2-install-boot --help > out/cli/help && grep -q 'instance install' out/cli/help
+      - out/cli/ec2-install-boot version
+      - docker run --rm {{.CLI}} export docker.io/library/hello-world:latest | tar -tf - | grep -x hello
 
   ami:
     desc: Make an AMI from disk.raw with Packer. Needs AWS credentials and AWS_DEFAULT_REGION in the environment. DISK is the image that holds disk.raw (default the tag "disk") or a file such as out/disk.raw. NAME prefixes the AMI name and is the tag "project"
@@ -99,10 +140,11 @@ tasks:
       - out/ec2-install-boot {{.CLI_ARGS}}
 
   push:
-    desc: Push the OCI image, and the boot files as the tag "disk". Needs a docker login to Docker Hub
+    desc: Push the OCI image, the boot files as the tag "disk", and the CLI as the tag "cli". Needs a docker login to Docker Hub
     requires:
       vars: [TAG]
     cmds:
-      - docker build --target os -t {{.IMAGE}}:latest -t {{.IMAGE}}:{{.TAG}} .
-      - docker build --target disk -t {{.IMAGE}}:disk -t {{.IMAGE}}:{{.TAG}}-disk .
+      - docker build --build-arg COMMIT={{.COMMIT}} --target os -t {{.IMAGE}}:latest -t {{.IMAGE}}:{{.TAG}} .
+      - docker build --build-arg COMMIT={{.COMMIT}} --target disk -t {{.IMAGE}}:disk -t {{.IMAGE}}:{{.TAG}}-disk .
+      - docker build --build-arg COMMIT={{.COMMIT}} --target cli-image -t {{.IMAGE}}:cli -t {{.IMAGE}}:{{.TAG}}-cli .
       - docker push --all-tags {{.IMAGE}}

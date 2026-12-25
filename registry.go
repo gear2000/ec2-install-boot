@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"regexp"
 	"strings"
 	"time"
@@ -22,14 +23,57 @@ import (
 )
 
 func init() {
-	exportImage = export
 	registryUnreachable = func(err error) (bool, bool) {
 		var registry *transport.Error
 		if errors.As(err, &registry) {
-			return registry.StatusCode >= 500, true
+			// 429: the pull limit of Docker Hub. It ends by itself, so the boot script tries again.
+			return registry.StatusCode >= 500 || registry.StatusCode == http.StatusTooManyRequests, true
 		}
 		return false, false
 	}
+}
+
+// lookup asks the registry of an image if it has the image. HEAD downloads nothing, and Docker Hub
+// does not count it as a pull.
+// ponytail: HEAD does not say for which CPU the image is. Reading the manifest would, for one pull more.
+func lookup(ctx context.Context, image string) error {
+	ref, err := name.ParseReference(image)
+	if err != nil {
+		return err
+	}
+	auth, err := registryAuth(ctx, ref)
+	if err == nil {
+		_, err = remote.Head(ref, remote.WithContext(ctx), remote.WithAuth(auth))
+	}
+	if err != nil {
+		return fmt.Errorf("the registry does not give the image %s: %w", image, err)
+	}
+	return nil
+}
+
+// verdict is what a lookup by the operator says about an image: "" for there, or why an install
+// would fail (missing), or why the operator cannot tell (unchecked).
+type verdict struct{ missing, unchecked string }
+
+// judge looks an image up for the operator. Outside ECR the instance has no login either, so a
+// refusal holds for it too. In ECR it has the rights of its role, so only "not found" is certain.
+func judge(ctx context.Context, image string) verdict {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	err := lookup(ctx, image)
+	if err == nil {
+		return verdict{}
+	}
+	var registry *transport.Error
+	refused := errors.As(err, &registry)
+	ref, badName := name.ParseReference(image)
+	switch {
+	case badName != nil:
+		return verdict{missing: badName.Error()}
+	case unreachable(err), !refused, ecrHost.MatchString(ref.Context().RegistryStr()) && registry.StatusCode != http.StatusNotFound:
+		return verdict{unchecked: err.Error()}
+	}
+	return verdict{missing: err.Error()}
 }
 
 // stallTimeout is how long export waits for data from the registry before it gives up.

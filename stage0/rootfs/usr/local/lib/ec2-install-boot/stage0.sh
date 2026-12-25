@@ -1,22 +1,58 @@
 # Stage 0, sourced by boot.sh: the memory OS that holds all the logic. GRUB boots it while
 # /stage0.true exists on disk 0. It reads S3, in this order:
 #   hold      stay, touch no disk, keep the flag
-#   rc.local  run it in place of this script
+#   script    the one that STAGE0_SCRIPT names runs first, once in a boot. If it fails: stay
 #   install   (and no local) write stage 1 to disk 0 and stage 2 to disk 1, delete install,
 #             remove the flag, reboot into stage 1
 #   else      disk 0 has stage 1: remove the flag and reboot into stage 1. Else stay.
-# Every failure stays in stage 0, with the flag, and says why on the serial console.
+# Every failure stays in stage 0, with the flag, and says why on the serial console and in
+# instances/<id>/report in S3.
+
+# report runs|stays|left: write the report, for "instance show". It never stops stage 0.
+report() {
+  ec2-install-boot self report "$1" || say "cannot write the report to S3, going on"
+}
 
 give_up() {
   say "rebooting. /stage0.true stays, so stage 0 runs again"
   systemctl reboot
 }
 
-# A run that ends with 75 leaves nothing mounted, so that the next run can mount again.
+# A run that ends with 75 leaves nothing mounted, so that the next run can mount again. Any other end
+# means that stage 0 stays: leave takes this trap away before it reboots.
 on_exit() {
   local rc=$?
   umount -q $root $disk0 2>/dev/null || true
-  [ $rc = 0 ] || [ $rc = 75 ] || say "FAILED, staying in stage 0. The reason is above."
+  [ $rc != 75 ] || return 0
+  [ $rc = 0 ] || say "FAILED, staying in stage 0. The reason is above."
+  report stays
+}
+
+# leave <why>: reboot into stage 1. The flag is gone, and no disk is mounted.
+leave() {
+  trap - EXIT
+  say "$1: rebooting into stage 1"
+  report left
+  systemctl reboot
+  exit 0
+}
+
+# run_script <name>: run scripts/<name> from S3 as root, once in a boot, also when this file runs
+# again. A script that reboots the machine takes over: nothing may be written after that.
+run_script() {
+  local file=/run/ec2-install-boot.script
+  [ ! -e $file.done ] || return 0
+  say "running scripts/$1"
+  ec2-install-boot self get "scripts/$1" > $file
+  chmod 700 $file
+  $file || die "scripts/$1 ended with status $?"
+  if [ "$(systemctl is-system-running)" = stopping ]; then
+    trap - EXIT
+    say "scripts/$1 reboots the machine"
+    exit 0
+  fi
+  touch $file.done
+  say "scripts/$1 is done"
 }
 
 # unpack <image> <what> <dir> [file]...: the files of the image, or only the files named, into dir.
@@ -101,9 +137,8 @@ write_stage1() {
   say "wrote the stage 1 files of $1 to disk 0:$(du -h $disk0/stage1-* | awk '{printf " %s %s", $2, $1}')"
 }
 
-install_os() {  # install_os <image> <transition>
-  local image=$1 transition=$2 disk data
-  disk=$(find_disk1)
+install_os() {  # install_os <image> <disk> <transition>
+  local image=$1 disk=$2 transition=$3 data
   say "installing $image on $disk"
   wipefs -qa "$disk"
   # The two ext4 features are left out so that older target systems can check and mount the disk.
@@ -139,38 +174,43 @@ install_os() {  # install_os <image> <transition>
   say "installed $image on $disk"
 }
 
+install() {
+  local stage1_image stage2_image disk rc=0
+  [ -z "$(value PROBLEM)" ] || die "install is in S3, but there is $(value PROBLEM). Nothing was written"
+  stage1_image=$(value STAGE1_IMAGE) stage2_image=$(value STAGE2_IMAGE)
+  # Everything that can say no comes before the first write, so that a mistake in a name or a full
+  # pull limit leaves the machine with the system it has.
+  say "looking up $stage1_image and $stage2_image"
+  ec2-install-boot lookup "$stage1_image" "$stage2_image" || rc=$?
+  if [ $rc != 0 ]; then
+    say "nothing was written"
+    exit $rc
+  fi
+  disk=$(find_disk1)
+  mkdir -p $disk0
+  mount LABEL=BOOT_CTRL $disk0
+  write_stage1 "$stage1_image"
+  install_os "$stage2_image" "$disk" "$(value TRANSITION)"
+  ec2-install-boot self delete "instances/$(value INSTANCE_ID)/install"
+  say "deleted install in S3"
+  rm $disk0/stage0.true
+  umount $disk0
+  leave "both stages are installed"
+}
+
 main() {
   trap on_exit EXIT
   state=$(ec2-install-boot self show)
+  report runs
 
   # hold wins over everything else in S3, and no disk is touched: not even disk 0 is mounted.
   if [ "$(value HOLD)" = yes ]; then
     say "hold is in S3: staying in stage 0. No disk is touched, and every other file in S3 is left as it is"
     exit 0
   fi
-  local rc_local
-  rc_local=$(value RC_LOCAL)
-  if [ -n "$rc_local" ]; then
-    say "running $rc_local in place of the baked script"
-    ec2-install-boot self get "$rc_local" > /run/ec2-install-boot.rc.local
-    chmod 700 /run/ec2-install-boot.rc.local
-    exec /run/ec2-install-boot.rc.local
-  fi
-  say "running the baked script of stage 0"
-
+  [ -z "$(value STAGE0_SCRIPT)" ] || run_script "$(value STAGE0_SCRIPT)"
   if [ "$(value INSTALL)" = yes ] && [ "$(value LOCAL)" = no ]; then
-    [ -z "$(value PROBLEM)" ] || die "install is in S3, but there is $(value PROBLEM). Nothing was written"
-    mkdir -p $disk0
-    mount LABEL=BOOT_CTRL $disk0
-    write_stage1 "$(value STAGE1_IMAGE)"
-    install_os "$(value STAGE2_IMAGE)" "$(value TRANSITION)"
-    ec2-install-boot self delete "instances/$(value INSTANCE_ID)/install"
-    say "deleted install in S3"
-    rm $disk0/stage0.true
-    umount $disk0
-    say "both stages are installed: rebooting into stage 1"
-    systemctl reboot
-    exit 0
+    install
   fi
 
   local why="nothing is pending in S3"
@@ -195,6 +235,5 @@ main() {
   fi
   rm $disk0/stage0.true
   umount $disk0
-  say "$why: rebooting into stage 1"
-  systemctl reboot
+  leave "$why"
 }
