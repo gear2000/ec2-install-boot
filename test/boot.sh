@@ -366,6 +366,8 @@ case $1 in
     # QEMU cannot reach 169.254.169.123, so timesyncd says it timed out.
     wait_log 'systemd-timesyncd.* 169\.254\.169\.123:123'
     expect "$stage0" "nothing is pending in S3, and disk 0 has no stage 1: staying in stage 0" "Reached target multi-user.target"
+    in_order "Reached target network-online.target" "Started amazon-ssm-agent.service" ||
+      fail "the SSM agent started before the network was there"
     on_disk0 stage0.true || fail "the flag is gone"
     reports "stage 0 stays" "disk 0 has no stage 1: staying in stage 0"
     grep -qx "STAGE0_COMMIT=$(/out/ec2-install-boot version)" <<< "$(show)" || fail "the report has another commit than the CLI: $(show)"
