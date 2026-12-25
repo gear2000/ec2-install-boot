@@ -97,7 +97,8 @@ func unreachable(err error) bool {
 		return registry.StatusCode >= 500
 	case errors.As(err, &dns) && dns.IsNotFound:
 		return false // a registry name that does not exist is a mistake in IMAGE
-	case errors.As(err, &op), errors.Is(err, context.DeadlineExceeded), errors.Is(err, io.ErrUnexpectedEOF):
+	case errors.As(err, &op), errors.Is(err, context.DeadlineExceeded), errors.Is(err, io.ErrUnexpectedEOF),
+		errors.Is(err, io.EOF), errors.Is(err, errBrokeOff): // io.EOF: the server hung up without an answer
 		return true
 	}
 	return errors.As(err, &timeout) && timeout.Timeout()
@@ -107,6 +108,10 @@ func unreachable(err error) bool {
 var stallTimeout = 2 * time.Minute
 
 var errStalled = fmt.Errorf("the registry sent no data for %v: %w", stallTimeout, context.DeadlineExceeded)
+
+// errBrokeOff marks a read error while the layers come in, such as a connection reset by HTTP/2,
+// whose error types cannot be matched.
+var errBrokeOff = errors.New("the download of the image broke off")
 
 // export streams, so the image never has to fit in RAM. A private ECR registry gets a token
 // from the instance role. Every other registry is used without a login.
@@ -145,7 +150,7 @@ func pull(ctx context.Context, ref name.Reference, out io.Writer, alive func()) 
 	return err
 }
 
-// onRead calls alive after each read that returned data.
+// onRead calls alive after each read that returned data, and marks read errors with errBrokeOff.
 type onRead struct {
 	io.Reader
 	alive func()
@@ -155,6 +160,9 @@ func (r onRead) Read(p []byte) (int, error) {
 	n, err := r.Reader.Read(p)
 	if n > 0 {
 		r.alive()
+	}
+	if err != nil && err != io.EOF {
+		err = fmt.Errorf("%w: %w", errBrokeOff, err)
 	}
 	return n, err
 }

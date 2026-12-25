@@ -212,6 +212,27 @@ func answer(t *testing.T, status int) string {
 	return server.URL
 }
 
+// hangUp is a server that closes every connection without an answer.
+func hangUp(t *testing.T) string {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err == nil {
+			conn.Close()
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server.URL
+}
+
+// metadataAt is "self" with the metadata service at url.
+func metadataAt(t *testing.T, url string) error {
+	t.Setenv("AWS_EC2_METADATA_SERVICE_ENDPOINT", url)
+	t.Setenv("AWS_REGION", "")
+	t.Setenv("AWS_DEFAULT_REGION", "")
+	t.Setenv("AWS_CONFIG_FILE", filepath.Join(t.TempDir(), "none"))
+	return self(t.Context(), []string{"show"}, io.Discard)
+}
+
 // closedPort is an address where nothing listens.
 func closedPort(t *testing.T) string {
 	server := httptest.NewServer(nil)
@@ -229,7 +250,18 @@ func TestUnreachable(t *testing.T) {
 	exportFrom := func(url string) error {
 		return export(t.Context(), strings.TrimPrefix(url, "http://")+"/x:1", io.Discard)
 	}
-	registryURL := httptest.NewServer(registry.New(registry.Logger(log.New(io.Discard, "", 0))))
+	images := registry.New(registry.Logger(log.New(io.Discard, "", 0)))
+	registryURL := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/broken/blobs/") && r.Method == http.MethodGet {
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte("part of a layer"))
+			w.(http.Flusher).Flush()
+			conn, _, _ := w.(http.Hijacker).Hijack()
+			conn.Close() // the download breaks off in the middle
+			return
+		}
+		images.ServeHTTP(w, r)
+	}))
 	t.Cleanup(registryURL.Close)
 	ref, err := name.ParseReference(strings.TrimPrefix(registryURL.URL, "http://") + "/ok:1")
 	if err != nil {
@@ -242,6 +274,13 @@ func TestUnreachable(t *testing.T) {
 	if err := remote.Write(ref, img); err != nil {
 		t.Fatal(err)
 	}
+	broken, err := name.ParseReference(strings.TrimPrefix(registryURL.URL, "http://") + "/broken:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.Write(broken, img); err != nil {
+		t.Fatal(err)
+	}
 
 	for _, tt := range []struct {
 		name string
@@ -251,6 +290,12 @@ func TestUnreachable(t *testing.T) {
 		{"S3 answers 503", func() error { _, _, err := s3At(answer(t, 503)).get(t.Context(), "k"); return err }, true},
 		{"S3 is not there", func() error { _, _, err := s3At(closedPort(t)).get(t.Context(), "k"); return err }, true},
 		{"S3 answers 403", func() error { _, _, err := s3At(answer(t, 403)).get(t.Context(), "k"); return err }, false},
+		{"S3 hangs up", func() error { _, _, err := s3At(hangUp(t)).get(t.Context(), "k"); return err }, true},
+		{"the metadata service is not there", func() error { return metadataAt(t, closedPort(t)) }, true},
+		{"the metadata service answers 503", func() error { return metadataAt(t, answer(t, 503)) }, true},
+		{"the metadata service hangs up", func() error { return metadataAt(t, hangUp(t)) }, true},
+		{"the registry hangs up", func() error { return exportFrom(hangUp(t)) }, true},
+		{"the download of a layer breaks off", func() error { return export(t.Context(), broken.String(), io.Discard) }, true},
 		{"the registry answers 503", func() error { return exportFrom(answer(t, 503)) }, true},
 		{"the registry is not there", func() error { return exportFrom(closedPort(t)) }, true},
 		{"the registry answers 401", func() error { return exportFrom(answer(t, 401)) }, false},
