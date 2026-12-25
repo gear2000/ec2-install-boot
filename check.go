@@ -72,8 +72,8 @@ func check(ctx context.Context, c *call) error {
 			continue
 		}
 		find("ERROR", object, c.blind(m))
-		if m.definition != "" && m.definition != m.group && m.group != "" && !slices.Contains(names, m.group) {
-			find("WARNING", object, fmt.Sprintf("its tag %s is %s, but there is no definition with that name, so it uses %s", groupTag, m.group, m.definition))
+		if m.definition == "default" && m.group != "default" && m.group != "" && !slices.Contains(names, m.group) {
+			find("WARNING", object, fmt.Sprintf("its tag %s is %s, but there is no definition with that name, so it uses default", groupTag, m.group))
 		}
 		if set, ok := m.files["install"]; ok && m.state == "running" && time.Since(set) > lateInstall {
 			now, _ := m.now()

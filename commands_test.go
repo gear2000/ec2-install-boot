@@ -643,6 +643,12 @@ func TestCheck(t *testing.T) {
 	if w.json("check", &r); r.Instances != 1.0 || len(r.Findings) != 1 {
 		t.Errorf("check --json is %v", r)
 	}
+	// An instance whose own file names the definition does not use its tag, so there is nothing to warn about.
+	w.write("definitions/blue/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
+	w.write("instances/i-1/definition.env", "DEFINITION=blue\n")
+	if w.json("check", &r); len(r.Findings) != 0 {
+		t.Errorf("check of an instance with DEFINITION says %v", r.Findings)
+	}
 
 	w.write("definitions/web/definition.env", "STAGE2_IMAGE="+w.two+"x\nCOLOR=red\n")
 	w.write("definitions/web/definiton.env", "")
