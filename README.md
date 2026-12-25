@@ -111,8 +111,23 @@ task test    # runs the unit tests, then installs and boots in QEMU with fakes o
 
 The GitHub Action does both, and on `main` it pushes the OCI image.
 
+## The AMI
+
+```
+task ami     # registers an AMI made from out/disk.raw, with Packer in Docker
+```
+
+It needs AWS credentials and `AWS_DEFAULT_REGION` in the environment, and a default VPC. `NAME` (default `ec2-install-boot`) begins the AMI name and is the value of the tag `project`.
+
+Packer starts a `t3.micro` Ubuntu instance with SSH open to the public IP of this machine only. It writes `disk.raw` onto a new 2 GB volume, registers the snapshot of that volume, and deletes the instance, its key pair and its security group. The AMI is x86_64, HVM, with ENA and boot mode `legacy-bios`. Its disks are deleted when the instance terminates:
+
+- `/dev/xvda`: disk 0, 2 GB gp3, from `disk.raw`.
+- `/dev/sdb`: disk 1, 8 GB gp3, empty.
+
+Old AMIs and their snapshots stay until you delete them. The GitHub Action does not make the AMI.
+
 ## Not proven
 
-- Nothing here has run on a real EC2 instance, or against the real metadata service or S3.
+- Proven on one `t3.small` in ap-northeast-1 with an AMI from `task ami`, using the published Ubuntu, Rocky 10 and Rocky 9 images: the first boot, an install by kexec and by reboot, conversion between the three images, the way back through `/memory-os.true`, and an `rc.local`. Nothing else has run on a real EC2 instance.
 - Finding disk 1 by EBS device name when there are more than two disks. QEMU disks have no EBS name.
 - The kernel on disk 0 is the one from the install. A kernel update inside the OS on disk 1 does not change it.

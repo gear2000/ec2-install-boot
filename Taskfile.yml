@@ -28,6 +28,18 @@ tasks:
       - docker build -q -f Dockerfile.test -t ec2-install-boot-test .
       - docker run --rm --device /dev/kvm -e JOBS -v "{{.ROOT_DIR}}/out:/out:ro" -v "{{.ROOT_DIR}}/out/target.tar:/target.tar:ro" ec2-install-boot-test
 
+  ami:
+    desc: Make an AMI from out/disk.raw with Packer. Needs AWS credentials and AWS_DEFAULT_REGION in the environment. NAME prefixes the AMI name and is the tag "project"
+    vars:
+      NAME: '{{.NAME | default "ec2-install-boot"}}'
+    cmds:
+      - >-
+        docker run --rm -v "{{.ROOT_DIR}}:/src:ro" -w /src
+        -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN -e AWS_DEFAULT_REGION
+        --entrypoint sh hashicorp/packer:light-1.16.3 -c
+        'gzip -1c out/disk.raw > /tmp/disk.raw.gz && packer init ami.pkr.hcl
+        && packer build -color=false -var name={{.NAME}} -var disk=/tmp/disk.raw.gz ami.pkr.hcl'
+
   push:
     desc: Push the OCI image. Needs a docker login to Docker Hub
     requires:
