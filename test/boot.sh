@@ -98,8 +98,7 @@ published() {
   printf 'IMAGE=%s\nTRANSITION=%s\n' "$image" "$transition" > "$s3/instances/i-$n/definition.env"
   touch "$s3/instances/i-$n/install"
   # After TRANSITION=reboot, the way back to the memory OS: create /memory-os.true on disk 0.
-  # grep without -q: an early exit of grep fails the pipe under pipefail.
-  if ! debugfs -R 'ls -p /' "$part" 2>/dev/null | grep '/memory-os.true/' > /dev/null; then
+  if ! grep -q '/memory-os.true/' <<< "$(debugfs -R 'ls -p /' "$part" 2>/dev/null)"; then
     : > "$dir/empty"
     debugfs -w -R "write $dir/empty /memory-os.true" "$part" > /dev/null 2>&1
     memory_os_true || fail "$n: cannot create memory-os.true"
@@ -128,7 +127,7 @@ debugfs -w "$part" -f - > /dev/null 2>&1 <<CMDS
 rm /grub/grub.cfg
 write $dir/grub.cfg /grub/grub.cfg
 CMDS
-debugfs -R 'cat /grub/grub.cfg' "$part" 2>/dev/null | grep "linux.*$env" > /dev/null || fail "$n: cannot edit grub.cfg"
+grep -q "linux.*$env" <<< "$(debugfs -R 'cat /grub/grub.cfg' "$part" 2>/dev/null)" || fail "$n: cannot edit grub.cfg"
 
 cmdline='root=LABEL=TARGET_ROOT ro console=ttyS0 selinux=0'
 running='/dev/nvme[01]n1 *ext4 *TARGET_ROOT *rw'
