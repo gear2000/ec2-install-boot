@@ -357,6 +357,8 @@ func riskier(name string, set bool) func(context.Context, *call) error {
 					}
 					caution(file + " is set, so nothing will be installed until: ec2-install-boot instance clear-" + file + " " + m.id)
 				}
+			} else if c.reboot && m.install {
+				refuse(pendingInstallReboot(m))
 			} else if after.wipes() {
 				caution("a pending install, set " + age(m.files["install"]) + " ago, would wipe disk 1 at the next boot. To cancel it: " +
 					"ec2-install-boot instance clear-install " + m.id)

@@ -439,17 +439,17 @@ ec2-install-boot instance install $(ec2-install-boot instance list --definition 
 
 What the commands promise:
 
-- Only `instance install` lets the built-in flow wipe disk 1. `clear-hold`, `clear-local` and `reboot` stop when an
-  `install` that is still there would run at the next boot, and say so. When the definition or a script does not exist, or an
-  image is not set, that flow cannot install, and they go on: it writes nothing, and `install` waits in S3 for the first
-  boot after the repair. What your own scripts do to a disk, no command can see.
+- Only `instance install` lets the built-in flow wipe disk 1. `clear-hold` and `clear-local` without `--reboot` stop when an
+  `install` that is still there would wipe disk 1 at the next boot, and say so. `reboot`, `clear-hold --reboot` and
+  `clear-local --reboot` refuse whenever `install` is set, also when a mistake in the files would keep stage 0 from
+  installing. What your own scripts do to a disk, no command can see.
 - `hold`, `local` and `clear-install` write first and look afterwards: nothing keeps you from stopping a machine.
 - Every other command that can wipe or reboot checks all instances and the right to reboot before its first write, and
   `instance install` also both images. It refuses an instance that does not read this bucket. Then it goes from one instance
   to the next. If one fails, it names those that are left.
 - `--yes` is needed to install or reboot more than one instance, to install where `hold` or `local` is set, to let an older
   `install` run, to reboot an instance that is on hold, and to replace a script.
-- `check` ends with 1 while a machine has no images, also for a new one that waits in stage 0 on purpose.
+- `check` warns when a machine has no images, and exits 0 when that is all.
 - `script delete` refuses while a list of a definition or an instance names the script.
 - `instance show` and `definition show` print both lists, the file each one comes from, and as `STAGE0_SCRIPTS_ORDER` and
   `STAGE2_SCRIPTS_ORDER` the order in which the scripts run.

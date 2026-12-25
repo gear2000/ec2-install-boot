@@ -256,6 +256,21 @@ func (m machine) next() (word, sentence string) {
 	return word, "stage 0 " + sentence
 }
 
+// pendingInstallReboot says why reboot, clear-hold --reboot and clear-local --reboot must stop.
+func pendingInstallReboot(m machine) string {
+	word, _ := m.next()
+	msg := "install is set in S3. Only instance install may reboot with install there. To cancel: ec2-install-boot instance clear-install " + m.id
+	if word == nextInstall || word == nextScripts && !m.local {
+		return "a pending install, set " + age(m.files["install"]) + " ago, would wipe disk 1 at the next boot. To cancel it: ec2-install-boot instance clear-install " + m.id
+	}
+	if word == nextFails {
+		if p := strings.Join(m.mistakes(), "; "); p != "" {
+			return "install is set, but stage 0 cannot install yet: " + p + ". " + msg
+		}
+	}
+	return msg
+}
+
 // wipes says if the next boot can wipe disk 1. With STAGE0_SCRIPTS that is up to the scripts.
 func (m machine) wipes() bool {
 	word, _ := m.next()

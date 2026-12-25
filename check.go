@@ -129,8 +129,11 @@ func (c *call) checkFile(ctx context.Context, key string, find func(level, objec
 
 // checkAnswer checks what the lookup gives, and asks the registries for the images.
 func (c *call) checkAnswer(ctx context.Context, object string, w answer, find func(level, object, problem string)) {
-	for _, m := range w.mistakes() {
+	for _, m := range slices.Concat(present(w.broken), w.noStage0) {
 		find("ERROR", object, m)
+	}
+	for _, m := range w.noInstall {
+		find("WARNING", object, m)
 	}
 	find("WARNING", object, mixedPair(w.found))
 	for _, key := range []string{"STAGE1_IMAGE", "STAGE2_IMAGE"} {
