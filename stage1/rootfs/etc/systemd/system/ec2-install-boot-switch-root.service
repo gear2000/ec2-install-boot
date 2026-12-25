@@ -1,0 +1,16 @@
+[Unit]
+Description=Hand over the network and switch root to stage 2 on disk 1
+DefaultDependencies=no
+AssertPathExists=/etc/initrd-release
+# A unit that stops is always stopped before a unit that starts, if one is ordered after the other.
+# So this runs when boot.sh has ended, and the services of stage 1 (everything after basic.target)
+# and the network have stopped. switch-root.sh stops udev.
+After=ec2-install-boot.service basic.target sockets.target
+After=systemd-networkd.service systemd-networkd.socket systemd-resolved.service systemd-timesyncd.service
+After=NetworkManager.service chronyd.service
+# If the switch fails, stage 0 runs at the next boot.
+OnFailure=ec2-install-boot-hand-over.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/ec2-install-boot/switch-root.sh

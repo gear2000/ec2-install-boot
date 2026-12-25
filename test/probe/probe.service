@@ -1,0 +1,12 @@
+[Unit]
+Description=Report the running system for the test
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+StandardOutput=journal+console
+ExecStart=/bin/sh /usr/local/sbin/probe
+
+[Install]
+WantedBy=multi-user.target

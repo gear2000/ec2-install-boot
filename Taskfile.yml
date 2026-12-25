@@ -2,10 +2,14 @@ version: '3'
 
 vars:
   IMAGE: docker.io/config0/ec2-install-boot
+  # The boot images that the QEMU test builds stage 1 from and installs as stage 2: commit tags on
+  # Docker Hub, so that both come from the same image.
+  ROCKY: docker.io/config0/ec2-boot-image-rocky:dae18f4c207b46689944909bc0f13656e42b47f4
+  UBUNTU: docker.io/config0/ec2-boot-image-ubuntu:6cb11e90abb8e6587f89b0adada9337e3dc775a0
 
 tasks:
   build:
-    desc: Build out/vmlinuz, out/initrd.img, out/disk.raw and the CLI out/ec2-install-boot
+    desc: Build out/vmlinuz, out/initrd.img, out/disk.raw (stage 0, the flag, no stage 1) and the CLI out/ec2-install-boot
     cmds:
       - docker build --target boot --output type=local,dest=out .
 
@@ -15,18 +19,40 @@ tasks:
       - task: unit
       - task: qemu
 
+  tidy:
+    desc: Make go.mod and go.sum match the imports, with Go in Docker
+    cmds:
+      - docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "{{.ROOT_DIR}}:/src" -w /src golang:1.27 go mod tidy
+
+  stage1:
+    desc: Build stage 1 from the boot image BASE as the local image TAG, and save it to out/images/TAG.tar
+    requires:
+      vars: [BASE, TAG]
+    cmds:
+      - mkdir -p out/images
+      - docker build -q --target stage1 --build-arg STAGE1_BASE={{.BASE}} -t {{.TAG}} .
+      - docker save -o out/images/{{.TAG}}.tar {{.TAG}}
+
   unit:
     desc: Run the Go unit tests
     cmds:
       - docker build --progress plain --target unit --output type=cacheonly .
 
   qemu:
-    desc: Boot out/disk.raw in QEMU with an empty disk 1 and a fake metadata service, S3 and registry
+    desc: Boot out/disk.raw in QEMU through the three stages, with a fake metadata service, S3 and registry. CASES picks cases by number, such as "1 11"
     cmds:
-      - docker build -q -t ec2-install-boot-target test/target
-      - docker save -o out/target.tar ec2-install-boot-target
+      - task: stage1
+        vars: {BASE: '{{.ROCKY}}-10', TAG: stage1-rocky10}
+      - task: stage1
+        vars: {BASE: '{{.ROCKY}}-9', TAG: stage1-rocky9}
+      - task: stage1
+        vars: {BASE: '{{.UBUNTU}}', TAG: stage1-ubuntu}
+      - docker build -q -t nokernel -f test/nokernel/Dockerfile test
+      - docker save -o out/images/nokernel.tar nokernel
       - docker build -q -f Dockerfile.test -t ec2-install-boot-test .
-      - docker run --rm --device /dev/kvm -e JOBS -v "{{.ROOT_DIR}}/out:/out:ro" -v "{{.ROOT_DIR}}/out/target.tar:/target.tar:ro" ec2-install-boot-test
+      - >-
+        docker run --rm --device /dev/kvm -e JOBS -e CASES -e ROCKY={{.ROCKY}} -e UBUNTU={{.UBUNTU}}
+        -v "{{.ROOT_DIR}}/out:/out:ro" ec2-install-boot-test
 
   ami:
     desc: Make an AMI from disk.raw with Packer. Needs AWS credentials and AWS_DEFAULT_REGION in the environment. DISK is the image that holds disk.raw (default the tag "disk") or a file such as out/disk.raw. NAME prefixes the AMI name and is the tag "project"
@@ -53,6 +79,24 @@ tasks:
         ecr get-login-password --region "$(echo '{{.DST}}' | cut -d . -f 4)" |
         docker run -i --rm -e SRC='{{.SRC}}' -e DST='{{.DST}}' --entrypoint sh gcr.io/go-containerregistry/crane/debug:v0.22.1
         -c 'crane auth login -u AWS --password-stdin "${DST%%/*}" && crane copy "$SRC" "$DST"'
+
+  big-to-ecr:
+    desc: Copy the image SRC to DST in a private ECR repository with a layer of 3 GB of random data added, for the test of an image larger than the RAM. Needs AWS credentials in the environment
+    requires:
+      vars: [SRC, DST]
+    cmds:
+      - >-
+        docker run --rm -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN amazon/aws-cli:2.44.8
+        ecr get-login-password --region "$(echo '{{.DST}}' | cut -d . -f 4)" |
+        docker run -i --rm -e SRC='{{.SRC}}' -e DST='{{.DST}}' --entrypoint sh gcr.io/go-containerregistry/crane/debug:v0.22.1
+        -c 'crane auth login -u AWS --password-stdin "${DST%%/*}" && mkdir /big
+        && for i in 1 2 3; do head -c 1073741824 /dev/urandom > /big/random-$i; done
+        && tar -cf /big.tar -C / big && rm -r /big && crane append -b "$SRC" -f /big.tar -t "$DST"'
+
+  cli:
+    desc: 'Run the CLI out/ec2-install-boot with the arguments after --, such as: task cli -- instance show i-0abc123'
+    cmds:
+      - out/ec2-install-boot {{.CLI_ARGS}}
 
   push:
     desc: Push the OCI image, and the boot files as the tag "disk". Needs a docker login to Docker Hub

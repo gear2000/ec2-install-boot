@@ -8,8 +8,9 @@ RUN CGO_ENABLED=0 go build -o /fake ./test/fake
 
 FROM ubuntu:26.04
 RUN apt-get update \
- && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 e2fsprogs fdisk \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 e2fsprogs fdisk cpio \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=fake /fake /usr/local/bin/
+COPY test/probe/ /probe/
 COPY test/boot.sh /boot.sh
 ENTRYPOINT ["/boot.sh"]

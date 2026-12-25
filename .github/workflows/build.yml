@@ -21,7 +21,10 @@ jobs:
       - name: Build vmlinuz, initrd.img, disk.raw and the CLI
         run: task build
 
+      # 4 machines of 2 GB at a time: the runner has 4 CPUs and 16 GB.
       - name: Run the unit tests, and install and boot in QEMU
+        env:
+          JOBS: 4
         run: task test
 
       - uses: actions/upload-artifact@v4

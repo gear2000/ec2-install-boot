@@ -1,0 +1,7 @@
+# boot.sh isolates this target to boot stage 2 by switch root. Isolating stops every other unit
+# of stage 1. It leaves the journal, the mounts and ec2-install-boot.service, which ends by itself.
+[Unit]
+Description=Switch root to stage 2 on disk 1
+DefaultDependencies=no
+AllowIsolate=yes
+Wants=ec2-install-boot-switch-root.service systemd-journald.service

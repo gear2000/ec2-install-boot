@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -16,18 +15,27 @@ type store interface {
 	list(ctx context.Context, prefix string) ([]string, error)
 }
 
-// definition is the content of a definition.env file.
+// definition is the content of a definition.env file. An empty field is a key the file does not have.
 type definition struct {
-	Image      string
-	Transition string // kexec or reboot, empty when the file does not say
-	Definition string // instance files only: a folder under definitions/
+	Definition  string // instance files only: a folder under definitions/
+	Stage1Image string
+	Stage2Image string
+	Transition  string // switchroot or kexec
+}
+
+// keys are the keys of a definition.env file, in the order they are written.
+var keys = []string{"DEFINITION", "STAGE1_IMAGE", "STAGE2_IMAGE", "TRANSITION"}
+
+func (d *definition) field(key string) *string {
+	return map[string]*string{"DEFINITION": &d.Definition, "STAGE1_IMAGE": &d.Stage1Image,
+		"STAGE2_IMAGE": &d.Stage2Image, "TRANSITION": &d.Transition}[key]
 }
 
 func (d definition) String() string {
 	s := ""
-	for _, kv := range [][2]string{{"DEFINITION", d.Definition}, {"IMAGE", d.Image}, {"TRANSITION", d.Transition}} {
-		if kv[1] != "" {
-			s += kv[0] + "=" + kv[1] + "\n"
+	for _, key := range keys {
+		if v := *d.field(key); v != "" {
+			s += key + "=" + v + "\n"
 		}
 	}
 	return s
@@ -35,9 +43,6 @@ func (d definition) String() string {
 
 func definitionFolder(name string) string { return "definitions/" + name }
 func instanceFolder(id string) string     { return "instances/" + id }
-
-// errDefinition marks a definition that is missing or wrong, as opposed to S3 not answering.
-var errDefinition = errors.New("no usable definition")
 
 // parseDefinition reads KEY=value lines of the file key as text. Blank lines and # comments are
 // skipped. An unknown key is ignored with a warning on stderr.
@@ -50,25 +55,23 @@ func parseDefinition(key string, data []byte) (definition, error) {
 		}
 		name, value, ok := strings.Cut(line, "=")
 		if !ok {
-			return d, fmt.Errorf("line %d is not KEY=value: %q", i+1, line)
+			return d, fmt.Errorf("%s line %d is not KEY=value: %q", key, i+1, line)
 		}
-		switch name {
-		case "IMAGE":
-			d.Image = value
-		case "TRANSITION":
-			d.Transition = value
-		case "DEFINITION":
-			d.Definition = value
-		default:
+		if f := d.field(name); f != nil {
+			*f = value
+		} else {
 			log.Printf("warning: %s line %d: the unknown key %q is ignored", key, i+1, name)
 		}
 	}
-	return d, checkTransition(d.Transition)
+	if err := checkTransition(d.Transition); err != nil {
+		return d, fmt.Errorf("%s: %w", key, err)
+	}
+	return d, nil
 }
 
 func checkTransition(t string) error {
-	if t != "" && t != "kexec" && t != "reboot" {
-		return fmt.Errorf("TRANSITION is %q, it must be kexec or reboot", t)
+	if t != "" && t != "switchroot" && t != "kexec" {
+		return fmt.Errorf("TRANSITION is %q, it must be switchroot or kexec", t)
 	}
 	return nil
 }
@@ -82,70 +85,160 @@ func readDefinition(ctx context.Context, s store, name string) (d definition, ke
 	}
 	d, err = parseDefinition(key, data)
 	if err == nil && d.Definition != "" {
-		err = errors.New("DEFINITION is only for instance files")
+		err = fmt.Errorf("%s: DEFINITION is only for instance files", key)
 	}
-	if err == nil && d.Image == "" {
-		err = errors.New("IMAGE is missing")
-	}
-	if err != nil {
-		return d, key, true, fmt.Errorf("%w: %s: %w", errDefinition, key, err)
-	}
-	return d, key, true, nil
+	return d, key, true, err
 }
 
 // resolved is everything S3 says about one instance.
 type resolved struct {
-	Image      string
-	Transition string
-	Source     string // the file IMAGE and TRANSITION come from
-	RCLocal    string // the rc.local to run, empty for the script baked into the image
-	Install    bool   // the install file exists
-	Problem    string // why there is no Image
+	Hold    bool // the hold file exists: nothing else counts
+	Local   bool // the local file exists: boot stage 2, install or not
+	Install bool // the install file exists
+	// Each key and the file it comes from.
+	Stage1Image, Stage1From     string
+	Stage2Image, Stage2From     string
+	Transition, TransitionFrom  string
+	RCLocal                     string // the rc.local stage 0 runs, empty for the script baked into the image
+	Problem                     string // why stage 0 cannot install: a missing image
 }
 
 func (r resolved) String() string {
-	install := "none"
-	if r.Install {
-		install = "pending"
+	yes := map[bool]string{true: "yes", false: "no"}
+	return fmt.Sprintf("HOLD=%s\nLOCAL=%s\nINSTALL=%s\n"+
+		"STAGE1_IMAGE=%s\nSTAGE1_IMAGE_FROM=%s\nSTAGE2_IMAGE=%s\nSTAGE2_IMAGE_FROM=%s\nTRANSITION=%s\nTRANSITION_FROM=%s\n"+
+		"RC_LOCAL=%s\nPROBLEM=%s\nNEXT_BOOT=%s\nNEXT_BOOT_IN_STAGE0=%s\n",
+		yes[r.Hold], yes[r.Local], yes[r.Install], r.Stage1Image, r.Stage1From, r.Stage2Image, r.Stage2From,
+		r.Transition, r.TransitionFrom, r.RCLocal, r.Problem, r.next(), r.nextInStage0())
+}
+
+// next says what the next boot does on a machine that runs stage 2: GRUB boots stage 1.
+func (r resolved) next() string {
+	switch {
+	case r.Hold:
+		return "stage 1 hands over to stage 0, which stays in memory and touches no disk (hold)"
+	case r.Local && r.Install:
+		return "stage 1 boots stage 2 by " + r.Transition + " (local). install is left in S3"
+	case r.Local:
+		return "stage 1 boots stage 2 by " + r.Transition + " (local)"
+	case r.Install:
+		return "stage 1 hands over to stage 0, which " + r.stage0Install()
 	}
-	return fmt.Sprintf("IMAGE=%s\nTRANSITION=%s\nSOURCE=%s\nRC_LOCAL=%s\nINSTALL=%s\nPROBLEM=%s\n",
-		r.Image, r.Transition, r.Source, r.RCLocal, install, r.Problem)
+	return "stage 1 boots stage 2 by " + r.Transition
+}
+
+// nextInStage0 says what the next boot does on a machine that is in stage 0: GRUB boots stage 0.
+func (r resolved) nextInStage0() string {
+	switch {
+	case r.Hold:
+		return "stay in memory and touch no disk (hold)"
+	case r.RCLocal != "":
+		return "run " + r.RCLocal + " in place of the baked script"
+	case r.Install && !r.Local:
+		return r.stage0Install()
+	}
+	return "boot stage 1, which then does what NEXT_BOOT says. Stage 0 stays if disk 0 has no stage 1, " +
+		"and once after stage 1 could not boot stage 2"
+}
+
+func (r resolved) stage0Install() string {
+	switch {
+	case r.RCLocal != "":
+		return "runs " + r.RCLocal + " in place of the baked script"
+	case r.Problem != "":
+		return "fails and stays: " + r.Problem
+	}
+	return "installs " + r.Stage1Image + " as stage 1 and " + r.Stage2Image + " on disk 1, then boots stage 1, " +
+		"which boots stage 2 by " + r.Transition
 }
 
 // resolve applies the lookup order of the S3 convention to one instance.
 func resolve(ctx context.Context, s store, id, group string) (resolved, error) {
 	var r resolved
-	key := instanceFolder(id) + "/definition.env"
-	data, _, err := s.get(ctx, key)
-	if err != nil {
-		return r, err
+	var err error
+	// The three files come first: with hold nothing else is read, so a broken definition.env
+	// cannot keep an instance from holding. A failed read is an error, never a missing file.
+	for _, f := range []struct {
+		name string
+		to   *bool
+	}{{"hold", &r.Hold}, {"local", &r.Local}, {"install", &r.Install}} {
+		if _, *f.to, err = s.get(ctx, instanceFolder(id)+"/"+f.name); err != nil {
+			return r, err
+		}
 	}
-	own, err := parseDefinition(key, data)
-	if err != nil {
-		return r, fmt.Errorf("%s: %w", key, err)
+	if r.Hold {
+		return r, nil
 	}
 
-	d, source, err := resolveImage(ctx, s, own, key, group)
-	switch {
-	case errors.Is(err, errDefinition):
-		// Not fatal here: an instance with nothing to install does not need an image.
-		r.Problem = err.Error()
-	case err != nil:
+	// The files that can hold the keys, in order: the file of the instance, the definition its
+	// DEFINITION names or else that of the group-id tag, and the default. A mistake in any of them
+	// is an error, never a reason to go on to the next.
+	type file struct {
+		key string
+		d   definition
+	}
+	ownKey := instanceFolder(id) + "/definition.env"
+	data, _, err := s.get(ctx, ownKey)
+	if err != nil {
 		return r, err
-	default:
-		r.Image, r.Transition, r.Source = d.Image, d.Transition, source
-		if r.Transition == "" {
-			r.Transition = "kexec"
+	}
+	own, err := parseDefinition(ownKey, data)
+	if err != nil {
+		return r, err
+	}
+	files := []file{{ownKey, own}}
+	folders := []string{instanceFolder(id)}
+	names := []string{group, "default"}
+	if own.Definition != "" {
+		names[0] = own.Definition
+	}
+	for i, name := range names {
+		if name == "" {
+			continue
+		}
+		d, key, found, err := readDefinition(ctx, s, name)
+		if err != nil {
+			return r, err
+		}
+		if !found && i == 0 && own.Definition != "" {
+			return r, fmt.Errorf("%s names DEFINITION=%s, but %s does not exist", ownKey, own.Definition, key)
+		}
+		folders = append(folders, definitionFolder(name))
+		if found {
+			files = append(files, file{key, d})
 		}
 	}
 
-	folders := []string{instanceFolder(id)}
-	if own.Definition != "" {
-		folders = append(folders, definitionFolder(own.Definition))
-	} else if group != "" {
-		folders = append(folders, definitionFolder(group))
+	for _, k := range []struct {
+		key         string
+		value, from *string
+	}{{"STAGE1_IMAGE", &r.Stage1Image, &r.Stage1From}, {"STAGE2_IMAGE", &r.Stage2Image, &r.Stage2From},
+		{"TRANSITION", &r.Transition, &r.TransitionFrom}} {
+		for _, f := range files {
+			if v := *f.d.field(k.key); v != "" {
+				*k.value, *k.from = v, f.key
+				break
+			}
+		}
 	}
-	for _, folder := range append(folders, definitionFolder("default")) {
+	if r.Transition == "" {
+		r.Transition, r.TransitionFrom = "switchroot", "(the default)"
+	}
+	var missing []string
+	for _, k := range []struct{ key, value string }{{"STAGE1_IMAGE", r.Stage1Image}, {"STAGE2_IMAGE", r.Stage2Image}} {
+		if k.value == "" {
+			missing = append(missing, k.key)
+		}
+	}
+	if missing != nil {
+		var searched []string
+		for _, f := range files {
+			searched = append(searched, f.key)
+		}
+		r.Problem = fmt.Sprintf("no %s in %s", strings.Join(missing, " and no "), strings.Join(searched, ", "))
+	}
+
+	for _, folder := range folders {
 		_, found, err := s.get(ctx, folder+"/rc.local")
 		if err != nil {
 			return r, err
@@ -155,40 +248,5 @@ func resolve(ctx context.Context, s store, id, group string) (resolved, error) {
 			break
 		}
 	}
-
-	_, r.Install, err = s.get(ctx, instanceFolder(id)+"/install")
-	return r, err
-}
-
-// resolveImage returns the first definition that applies, and the file its IMAGE comes from.
-// A TRANSITION in the file of the instance wins over the TRANSITION of that definition.
-func resolveImage(ctx context.Context, s store, own definition, ownKey, group string) (definition, string, error) {
-	if own.Image != "" {
-		return own, ownKey, nil
-	}
-	d, key, err := findDefinition(ctx, s, own, ownKey, group)
-	if own.Transition != "" {
-		d.Transition = own.Transition
-	}
-	return d, key, err
-}
-
-// findDefinition returns the definition that DEFINITION names, or else that of the group, or else the default.
-func findDefinition(ctx context.Context, s store, own definition, ownKey, group string) (definition, string, error) {
-	if own.Definition != "" {
-		d, key, found, err := readDefinition(ctx, s, own.Definition)
-		if err == nil && !found {
-			err = fmt.Errorf("%w: %s names DEFINITION=%s, but %s does not exist", errDefinition, ownKey, own.Definition, key)
-		}
-		return d, key, err
-	}
-	for _, name := range []string{group, "default"} {
-		if name == "" {
-			continue
-		}
-		if d, key, found, err := readDefinition(ctx, s, name); found || err != nil {
-			return d, key, err
-		}
-	}
-	return definition{}, "", fmt.Errorf("%w: no %s, no definition for the group-id %q, and no definitions/default/definition.env", errDefinition, ownKey, group)
+	return r, nil
 }

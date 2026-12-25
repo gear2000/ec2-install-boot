@@ -1,0 +1,58 @@
+#!/bin/sh
+# Reports the running system on the serial console for test/boot.sh, once the boot has ended.
+# Each line starts with PROBE. It runs on Ubuntu and Rocky, so it uses no tool they may lack.
+systemctl is-system-running --wait > /dev/null
+p() { echo "PROBE $*"; }
+. /etc/os-release
+p "os: $PRETTY_NAME"
+p "kernel: $(uname -r)"
+# PID 1 runs from disk 1 when its program is on the filesystem of /.
+on_root=no
+[ "$(stat -L -c %d /proc/1/exe)" = "$(stat -c %d /)" ] && on_root=yes
+p "pid1: $(cat /proc/1/comm) $(readlink /proc/1/exe), on /: $on_root, $(systemctl --version | head -n 1)"
+p "state: $(systemctl is-system-running)"
+p "cmdline: $(cat /proc/cmdline)"
+p "lsm: $(cat /sys/kernel/security/lsm 2>/dev/null), selinuxfs: $(ls -d /sys/fs/selinux 2>/dev/null || echo none)"
+failed=$(systemctl --failed --plain --no-legend | awk '{print $1}' | tr '\n' ' ')
+p "failed: ${failed:-none}"
+p "root: $(findmnt -no SOURCE,FSTYPE,LABEL,OPTIONS /)"
+p "hostname: $(uname -n)"
+p "fstab: $(grep -v '^#' /etc/fstab | tr -s ' \t' ' ' | tr '\n' ';')"
+p "data: $(findmnt -no LABEL /data) $(cat /data/marker 2>/dev/null)"
+p "modules: $(ls -d "/lib/modules/$(uname -r)" 2>/dev/null) $(wc -l < /proc/modules) loaded, $(modprobe --version | tr '\n' ' ')"
+for m in dummy bonding nbd vxlan; do
+  if [ ! -e "/sys/module/$m" ] && modprobe "$m"; then
+    p "modprobe: $m loaded: $(grep -c "^$m " /proc/modules)"
+    break
+  fi
+done
+# Processes left from the memory OS run in a different root, or from a file that was deleted.
+# Kernel threads, which have no command line, keep the root the kernel started with.
+others=""
+for d in /proc/[0-9]*; do
+  [ -n "$(tr -d '\0' < "$d/cmdline" 2>/dev/null)" ] || continue
+  [ "$(stat -L -c %d:%i "$d/root" 2>/dev/null)" = "$(stat -c %d:%i /)" ] || [ ! -e "$d/root" ] ||
+    others="$others$(cat "$d/comm" 2>/dev/null) "
+done
+p "other root: ${others:-none}"
+deleted=0
+for d in /proc/[0-9]*; do
+  case $(readlink "$d/exe" 2>/dev/null) in *' (deleted)') deleted=$((deleted + 1)) ;; esac
+done
+p "deleted exe: $deleted"
+p "processes: $(for d in /proc/[0-9]*; do [ -n "$(tr -d '\0' < "$d/cmdline" 2>/dev/null)" ] && cat "$d/comm" 2>/dev/null; done | sort | uniq -c | awk '{printf "%s(%s) ", $2, $1}')"
+# The local IPv4 addresses other than 127.x, from the kernel: not every image has ip.
+net=$(awk '/\/32 host LOCAL/ {print a} {a = $2}' /proc/net/fib_trie | grep -v '^127\.' | sort -u | tr '\n' ' ')
+p "net: ${net:-none}, default route via $(awk '$2 == "00000000" {print $1}' /proc/net/route | head -n 1)"
+p "dns: $(getent hosts registry-1.docker.io | head -n 1)"
+sync
+echo 3 > /proc/sys/vm/drop_caches
+# free -m when the image has it, else the same numbers from /proc/meminfo.
+if command -v free > /dev/null; then
+  p "free: $(free -m | awk '/^Mem:/ {print "total", $2, "used", $3, "free", $4, "available", $7, "MB"}')"
+else
+  p "free: $(awk '/^MemTotal:/ {t = $2} /^MemFree:/ {f = $2} /^MemAvailable:/ {a = $2}
+    END {printf "total %d used %d free %d available %d MB, from /proc/meminfo", t / 1024, (t - a) / 1024, f / 1024, a / 1024}' /proc/meminfo)"
+fi
+p "mem: $(grep -E '^(MemTotal|MemFree|MemAvailable|Buffers|Cached|Shmem|Slab):' /proc/meminfo | tr -s ' ' | tr '\n' ' ')"
+p "done"

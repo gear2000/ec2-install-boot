@@ -1,9 +1,17 @@
-# The output reaches the serial console because GRUB boots the memory OS with
-# systemd.journald.forward_to_console=1.
+# The same unit runs boot.sh in stage 0 and in stage 1. The output reaches the serial console
+# because GRUB boots both with systemd.journald.forward_to_console=1.
 [Unit]
-Description=Install the OS on disk 1 when S3 asks for it, and boot it
+Description=Read S3 and act on it: install, boot the next stage, or stay
+# The switch to stage 2 isolates a target while this still runs, and this must end by itself.
+# IgnoreOnIsolate keeps the isolation from stopping it. The default dependencies are replaced
+# by the same order without Requires=sysinit.target, whose stop would stop this too. Without
+# them multi-user.target would not wait for this, so Before= says it.
+IgnoreOnIsolate=yes
+DefaultDependencies=no
 Wants=network-online.target
-After=network-online.target
+After=sysinit.target basic.target network-online.target
+Before=multi-user.target shutdown.target
+Conflicts=shutdown.target
 
 [Service]
 Type=oneshot
