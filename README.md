@@ -49,7 +49,7 @@ my-bucket/
 ├─ definitions/<name>/definition.env, rc.local (optional)      default/ is the fallback
 └─ instances/<instance id>/
    ├─ definition.env   (optional)
-   ├─ rc.local         (optional)
+   ├─ rc.local         (optional; runs in stage 0 only)
    ├─ hold             (empty file; only the operator deletes it)
    ├─ local            (empty file; only the operator deletes it)
    └─ install          (empty file; stage 0 deletes it after a successful install)
@@ -85,8 +85,9 @@ A mistake in any of these files is an error, never a reason to try the next file
 with a warning. A missing `STAGE1_IMAGE` or `STAGE2_IMAGE` fails only an install.
 
 `rc.local`: the first one in the folder of the instance, of its `DEFINITION` or else of its group-id,
-and `definitions/default/`. Only stage 0 runs it, after `hold`, as root in place of its own script. It
-can use `ec2-install-boot self` and `ec2-install-boot export`.
+and `definitions/default/`. It runs in stage 0, and only there: as root, after `hold` is checked, in
+place of the script of stage 0, so with an `rc.local` stage 0 does not install and does not boot stage 1
+by itself. Stage 1 and stage 2 never run it. It can use `ec2-install-boot self` and `ec2-install-boot export`.
 
 ## What each stage does
 
@@ -308,14 +309,28 @@ HVM, with ENA and boot mode `legacy-bios`. Its disks are deleted when the instan
 Old AMIs and their snapshots stay until you delete them. The GitHub Action does not make the AMI: it has no AWS
 credentials.
 
-## Not proven
+## Proven and not proven
 
-- The three stages ran in QEMU only. No EC2 instance has booted them yet.
-- QEMU has no ENA network card and no EC2 credentials, and cannot reach `169.254.169.123`. The SSM agent of
-  stage 2 is shown to start, not to register.
+Proven on one `t3.small` in ap-northeast-1 on 2026-12-25, with an AMI from `task ami`, three disks (disk 0,
+an empty disk 1, a `PERSISTENT` volume) and the published Rocky 9, Rocky 10 and Ubuntu pairs, every step
+through the CLI and `--reboot`:
+- a new instance stays in stage 0 with SSM; Run Command is root, `sudo` is there;
+- `install` writes both stages, deletes `install` and removes the flag; stage 1 switches root on ENA, and
+  stage 2 runs on the kernel of stage 1 with `/` read-write, `/data` mounted, its own network, DNS, time
+  from `169.254.169.123` and its SSM agent online;
+- a reboot goes through stage 1 only; `hold` stops in stage 0 without touching a disk, also from a stage 2
+  with no network and no SSM; `clear-hold` boots stage 2 again; `install` on a running machine converts
+  Rocky 10 to Ubuntu to Rocky 9; `local` beside `install` boots disk 1 and leaves `install`;
+- an `rc.local` runs as root in stage 0;
+- a 3.6 GB image from a private ECR repository installs on 2 GB of RAM, MemAvailable never lower than
+  1.1 GB and nothing in `/tmp`.
+
+Not proven:
+- Instance types other than `t3.small`, and regions other than ap-northeast-1.
+- `TRANSITION=kexec` on EC2. It ran in QEMU only.
 - A switch root that PID 1 accepts and then fails is not handed over. A switch root that `switch-root.sh` or
   PID 1 refuses is.
-- Finding disk 1 by EBS device name among more than one blank disk. QEMU disks have no EBS name.
-- `--reboot` is proven by unit tests with a fake EC2 only.
+- Finding disk 1 by EBS device name among more than one blank disk. The EC2 run had one blank disk.
+- An interactive Session Manager shell. Run Command only.
 
 License: Apache License 2.0, see [LICENSE](LICENSE).
