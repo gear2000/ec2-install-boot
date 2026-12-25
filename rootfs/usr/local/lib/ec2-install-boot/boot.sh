@@ -72,6 +72,13 @@ fi
 # The loop then runs the script again from the start, and after 5 minutes of that it gives up.
 # Each run is a new process, so that errexit holds in it.
 if [ "${1:-}" != --once ]; then
+  # Go on as soon as there is a default route and a name server. network-online.target is of no use: with
+  # systemd-networkd it also waits for IPv6, one to two seconds more, and with NetworkManager it can come
+  # before the network card, and the first try then fails.
+  for _ in $(seq 100); do
+    grep -qs ^nameserver /etc/resolv.conf && grep -q $'^[^\t]*\t00000000\t' /proc/net/route && break
+    sleep 0.1
+  done
   limit=${EC2_INSTALL_BOOT_RETRY_SECONDS:-300} since=
   while :; do
     rc=0
