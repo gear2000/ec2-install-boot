@@ -440,13 +440,16 @@ ec2-install-boot instance install $(ec2-install-boot instance list --definition 
 What the commands promise:
 
 - Only `instance install` lets the built-in flow wipe disk 1. `clear-hold`, `clear-local` and `reboot` stop when an
-  `install` is still there, and say so. What your own scripts do to a disk, no command can see.
+  `install` that is still there would run at the next boot, and say so. When the definition or a script does not exist, or an
+  image is not set, that flow cannot install, and they go on: it writes nothing, and `install` waits in S3 for the first
+  boot after the repair. What your own scripts do to a disk, no command can see.
 - `hold`, `local` and `clear-install` write first and look afterwards: nothing keeps you from stopping a machine.
-- Every other command that can wipe or reboot checks all instances, both images and the right to reboot before
-  its first write. It refuses an instance that does not read this bucket. Then it goes from one instance to the next. If
-  one fails, it names those that are left.
-- `--yes` is needed to install or reboot more than one instance, to let an older `install` run, to reboot an instance
-  that is on hold, and to replace a script.
+- Every other command that can wipe or reboot checks all instances and the right to reboot before its first write, and
+  `instance install` also both images. It refuses an instance that does not read this bucket. Then it goes from one instance
+  to the next. If one fails, it names those that are left.
+- `--yes` is needed to install or reboot more than one instance, to install where `hold` or `local` is set, to let an older
+  `install` run, to reboot an instance that is on hold, and to replace a script.
+- `check` ends with 1 while a machine has no images, also for a new one that waits in stage 0 on purpose.
 - `script delete` refuses while a list of a definition or an instance names the script.
 - `instance show` and `definition show` print both lists, the file each one comes from, and as `STAGE0_SCRIPTS_ORDER` and
   `STAGE2_SCRIPTS_ORDER` the order in which the scripts run.
@@ -461,12 +464,13 @@ What the commands promise:
 | `stage 0 runs` | It installs, or tries again. `instance show` has the last lines. |
 | `stage 0 stays` | It waits for you. `instance show` says why. |
 | `left stage 0` | It rebooted into stage 1. A plain reboot does not change this line, because it does not go through stage 0. |
-| `has not reached stage 0 yet` | `hold` or `install` is set, and stage 0 has not seen it: reboot the instance, or wait. |
+| `has not reached stage 0 yet` | `hold` or `install` is set, and stage 0 has not seen it: reboot the instance, or wait. With `local` beside `install` it stays like this, because stage 2 boots instead. |
 | `unknown: no report` | The instance has never booted a stage 0 that writes reports, or has no right to write one. |
 
 `SSM` is `Online`, `ConnectionLost` or `not registered`. The agent runs in stage 0 and in stage 2, so `Online` alone does not
-say which of them runs, and AWS says it for minutes after an agent has gone. Stage 2 is up when `NOW` is `left stage 0` and
-`SSM_LAST_PING` is more than 10 seconds later than `NOW_SINCE` and than the last reboot.
+say which of them runs, and AWS says it for minutes after an agent has gone. Stage 2 is up when `NOW` is `left stage 0`, or
+`has not reached stage 0 yet` with `local`, and `SSM_LAST_PING` is more than 10 seconds later than `NOW_SINCE` and than the
+last reboot.
 
 Rules for a fleet:
 
@@ -549,12 +553,14 @@ for `/data`, the last two blank at first) and the published Rocky 9, Rocky 10 an
 the rights listed above:
 
 - A new instance stays in stage 0 with SSM. Run Command is root. `instance list`, `instance show` and the report say where the
-  machine is and why, here and in every case below. Nobody needed the serial console to operate the machine or to recover it.
+  machine is and why, here and in the cases below, except the two that say so. Nobody needed the serial console to operate the
+  machine or to recover it.
 - `install` writes both stages, deletes `install` and removes the flag. Stage 1 switches root on ENA, and stage 2 runs on the
   kernel of stage 1 with `/` read-write, `/data` mounted, its own network, DNS, time from `169.254.169.123` and its SSM
   agent online. On a running machine an install converts Rocky 10 to Ubuntu to Rocky 9.
 - A reboot goes through stage 1 only. `hold` stops in stage 0 without touching a disk, `clear-hold` boots stage 2 again, and
-  `local` beside `install` boots disk 1 and leaves `install`.
+  `local` beside `install` boots disk 1 and leaves `install`. `NOW` then says `has not reached stage 0 yet`, not that stage 2
+  is up.
 - `STAGE0_SCRIPTS`: the three example scripts, in order. `10-prepare-data-disk.sh` formatted the blank volume for `/data` and
   left the blank disk 1 alone. Stage 0 tells two blank disks apart by their EBS device names.
 - `STAGE2_SCRIPTS`: from S3 onto disk 1, then run as root, sorted, at every boot, after the mount of `/data`. One that fails
@@ -562,6 +568,7 @@ the rights listed above:
 - A script or an image tag that does not exist: stage 0 stays, no disk is written, and the report names it. After the repair
   the install goes through.
 - A stage 2 with no network and no SSM: `instance hold --reboot` reaches stage 0, and `instance install --reboot` repairs it.
+  Until then the CLI says `left stage 0` and `Online`, and only the old `SSM_LAST_PING` shows that stage 2 is dead.
 
 Proven that day with an earlier version of this kit: a 3.6 GB image from a private ECR repository installs on 2 GB of RAM,
 MemAvailable never lower than 1.1 GB and nothing in `/tmp`.
