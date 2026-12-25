@@ -18,7 +18,7 @@ Disk 0 has the label `BOOT_CTRL` and holds GRUB. While `/memory-os.true` exists 
 - `install` is missing and disk 1 has an OS: boot it with kexec.
 - `install` is missing and disk 1 has no OS: stay in the memory OS.
 
-If the metadata service, S3 or the registry cannot be reached (a network error, a time out, or an answer 5xx), the script says so on the serial console and runs again every 10 seconds. After 5 minutes it reboots the instance, and the memory OS tries again. Every other failure, such as a wrong definition, missing rights or an image without a kernel, stops the script at once: the instance stays in the memory OS and the serial console says why. In both cases `install` stays in S3, so the next boot of the memory OS tries again.
+If the metadata service, S3 or the registry cannot be reached (a network error, a time out, a download that breaks off, or an answer 5xx), the script says so on the serial console and runs again every 10 seconds. After 5 minutes it reboots the instance, and the memory OS tries again. Every other failure, such as a wrong definition, missing rights or an image without a kernel, stops the script at once: the instance stays in the memory OS and the serial console says why. In both cases `install` stays in S3, so the next boot of the memory OS tries again.
 
 After `TRANSITION=reboot`, S3 is not read any more. To install again, create `/memory-os.true` on the `BOOT_CTRL` disk and reboot.
 
@@ -149,7 +149,7 @@ Old AMIs and their snapshots stay until you delete them. The GitHub Action does 
 
 - Proven on one `t3.small` in ap-northeast-1 with an AMI from `task ami`, using the published Ubuntu, Rocky 10 and Rocky 9 images: the first boot, an install by kexec and by reboot, conversion between the three images, the way back through `/memory-os.true`, and an `rc.local`.
 - Proven on 2026-12-25 on one more `t3.small` there, with three and then four disks: Ubuntu from a private ECR repository with the token of the instance role, `DEFINITION` in the file of the instance, `TRANSITION=reboot` alone there (through GRUB), `instance cancel`, an `rc.local` in `definitions/default` with a group-id that has no folder, the refusal when every disk without the label has data (those disks stayed byte-identical), the `PERSISTENT` disk on `/data` through four installs, and time sync in the memory OS, Ubuntu, Rocky 9 and Rocky 10.
-- The retry and reboot when S3, the metadata service or the registry cannot be reached is proven in QEMU only.
+- The retry and reboot is proven in QEMU only, for S3 answering 503 and a registry that refuses connections. That the metadata service, a server that hangs up and a download that breaks off count as "cannot be reached" is proven by unit tests only.
 - Finding disk 1 by EBS device name among more than one blank disk. QEMU disks have no EBS name.
 
 License: Apache License 2.0, see [LICENSE](LICENSE).
