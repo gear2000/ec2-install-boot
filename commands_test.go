@@ -568,6 +568,9 @@ func TestPages(t *testing.T) {
 
 func TestCheck(t *testing.T) {
 	w := newWorld(t)
+	// EC2 shows a terminated instance for about an hour. This one never had a folder, so there is nothing to forget.
+	w.Instances["i-3"] = fakeaws.New("web")
+	w.Instances["i-3"].State = "terminated"
 	w.ok("check", "no errors in 1 definitions and 1 instances", "WARNING instance i-1: its tag ec2-install-boot-group-id is web")
 	type result struct {
 		Instances any `json:"INSTANCES"`

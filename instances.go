@@ -36,7 +36,7 @@ func (a *account) fleet(ctx context.Context) ([]machine, error) {
 	}
 	maps.Copy(known, more)
 	for id, i := range known {
-		if i.bucket == a.name && byID[id] == nil {
+		if i.bucket == a.name && i.live() && byID[id] == nil {
 			byID[id] = nil // no folder: everything comes from its group-id tag or the default
 		}
 	}
