@@ -133,7 +133,13 @@ func (c *call) checkAnswer(ctx context.Context, object string, w answer, find fu
 		find("ERROR", object, m)
 	}
 	for _, m := range w.noInstall {
-		find("WARNING", object, m)
+		// Only "no image at all" is a warning: it fails an install, which nobody asked for yet.
+		// A missing script, or one image without the other, is a mistake as on main.
+		if strings.HasPrefix(m, "no STAGE1_IMAGE and no STAGE2_IMAGE") {
+			find("WARNING", object, m)
+		} else {
+			find("ERROR", object, m)
+		}
 	}
 	find("WARNING", object, mixedPair(w.found))
 	for _, key := range []string{"STAGE1_IMAGE", "STAGE2_IMAGE"} {

@@ -453,8 +453,10 @@ case $1 in
     holds
     echo "PASS: hold beside local and install: stage 1 hands over, stage 0 holds"
     # local beats install in stage 0 too: stage 0 does not wipe disk 1, and boots stage 1.
-    orders clear-hold
+    # clear-hold --reboot is refused with install in S3: remove hold, then reboot with local.
+    cli instance clear-hold "$id" --yes
     predicts stage2
+    orders local
     boot
     rebooted "$stage0" "local is in S3, install is left there and ignored: rebooting into stage 1"
     refuse "installing"

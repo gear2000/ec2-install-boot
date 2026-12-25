@@ -328,7 +328,7 @@ where the machine is and what its next boot does.
   repair of the files in S3, `ec2-install-boot instance reboot i-0abc123` twice does it too: the first reboot only takes
   the reason away.
 - `NOW=stage 0 stays`, and the report says that the scripts are done: none of `STAGE0_SCRIPTS` called the built-in flow, or
-  that flow found no stage 1 on disk 0. Add a script that calls it, or set `install`, and reboot.
+  that flow found no stage 1 on disk 0. Add a script that calls it, or set `install` with `ec2-install-boot instance install i-0abc123 --reboot`.
 - `NOW=stage 0 runs`, with new lines at every look: a registry or S3 cannot be reached. It goes on by itself.
 - Many machines stopped in stage 0 at once: `ec2-install-boot check`. It names the file with the mistake.
 - The machine cycles between stage 1 and stage 0: `ec2-install-boot instance hold i-0abc123`. Stage 0 stays at its next pass.
@@ -464,7 +464,7 @@ What the commands promise:
 | `stage 0 runs` | It installs, or tries again. `instance show` has the last lines. |
 | `stage 0 stays` | It waits for you. `instance show` says why. |
 | `left stage 0` | It rebooted into stage 1. A plain reboot does not change this line, because it does not go through stage 0. |
-| `has not reached stage 0 yet` | `hold` or `install` is set, and stage 0 has not seen it: reboot the instance, or wait. With `local` beside `install` it stays like this, because stage 2 boots instead. |
+| `has not reached stage 0 yet` | `hold` or `install` is set, and stage 0 has not seen it: `instance install ID --reboot` (or `instance hold ID --reboot`), or wait. A plain `instance reboot` is refused while `install` is set. With `local` beside `install` it stays like this, because stage 2 boots instead. |
 | `unknown: no report` | The instance has never booted a stage 0 that writes reports, or has no right to write one. |
 
 `SSM` is `Online`, `ConnectionLost` or `not registered`. The agent runs in stage 0 and in stage 2, so `Online` alone does not

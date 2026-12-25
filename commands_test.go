@@ -398,7 +398,7 @@ func TestRiskierCommands(t *testing.T) {
 	w.ok("instance install i-1", "install is set", "wipes disk 1, installs "+w.two+" with stage 1 "+w.one)
 	w.rebooted("instance install")
 	for _, c := range []string{"instance reboot i-1", "instance clear-hold i-1 --reboot", "instance clear-local i-1 --reboot"} {
-		w.refused(c, "pending install", "instance clear-install i-1")
+		w.refused(c, "pending install", "instance clear-install i-1", "instance install i-1 --reboot")
 		w.refused(c+" --yes", "pending install")
 	}
 	w.ok("instance hold i-1")
@@ -715,6 +715,12 @@ func TestCheck(t *testing.T) {
 	w.ok("check", "WARNING instance i-1", "no STAGE1_IMAGE and no STAGE2_IMAGE", "no errors in")
 	w.Instances["i-4"] = fakeaws.New("web")
 	w.ok("check", "WARNING instance i-4", "no STAGE1_IMAGE and no STAGE2_IMAGE", "no errors in")
+
+	// One image without the other, and a missing script, are errors with exit 1, as on main.
+	w.write("instances/i-1/definition.env", "STAGE2_IMAGE="+w.two+"\n")
+	w.refused("check", "ERROR instance i-1", "no STAGE1_IMAGE")
+	w.write("instances/i-1/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\nSTAGE2_SCRIPTS=gone.sh\n")
+	w.refused("check", "ERROR instance i-1", "scripts/gone.sh does not exist")
 }
 
 // What NOW and NEXT say, from the files and the report.
