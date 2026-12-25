@@ -2,7 +2,8 @@
 # and boots the OS on disk 1.
 #
 #   --target os    the OCI image
-#   --target boot  vmlinuz, initrd.img and disk.raw made from "os", and the CLI
+#   --target disk  vmlinuz, initrd.img and disk.raw made from "os", pushed as the tag "disk"
+#   --target boot  the same files and the CLI
 #   --target unit  runs the Go unit tests
 
 FROM golang:1.27 AS source
@@ -29,6 +30,8 @@ RUN systemctl enable ec2-install-boot
 FROM docker.io/config0/ec2-memory-os:pack AS packed
 RUN --mount=type=bind,from=os,target=/os pack /os /out
 
-FROM scratch AS boot
+FROM scratch AS disk
 COPY --from=packed /out/ /
+
+FROM disk AS boot
 COPY --from=cli /ec2-install-boot /

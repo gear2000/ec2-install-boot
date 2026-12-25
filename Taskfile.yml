@@ -29,21 +29,25 @@ tasks:
       - docker run --rm --device /dev/kvm -e JOBS -v "{{.ROOT_DIR}}/out:/out:ro" -v "{{.ROOT_DIR}}/out/target.tar:/target.tar:ro" ec2-install-boot-test
 
   ami:
-    desc: Make an AMI from out/disk.raw with Packer. Needs AWS credentials and AWS_DEFAULT_REGION in the environment. NAME prefixes the AMI name and is the tag "project"
+    desc: Make an AMI from disk.raw with Packer. Needs AWS credentials and AWS_DEFAULT_REGION in the environment. DISK is the image that holds disk.raw (default the tag "disk") or a file such as out/disk.raw. NAME prefixes the AMI name and is the tag "project"
     vars:
       NAME: '{{.NAME | default "ec2-install-boot"}}'
+      DISK: '{{.DISK | default (print .IMAGE ":disk")}}'
     cmds:
       - >-
-        docker run --rm -v "{{.ROOT_DIR}}:/src:ro" -w /src
+        if [ -f "{{.DISK}}" ]; then disk="{{.DISK}}"; else disk=out/published/disk.raw &&
+        echo "FROM {{.DISK}}" | docker build --pull --platform linux/amd64 --output type=local,dest=out/published -; fi &&
+        docker run --rm -v "{{.ROOT_DIR}}:/src:ro" -v "$(realpath "$disk"):/disk.raw:ro" -w /src
         -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN -e AWS_DEFAULT_REGION
         --entrypoint sh hashicorp/packer:light-1.16.3 -c
-        'gzip -1c out/disk.raw > /tmp/disk.raw.gz && packer init ami.pkr.hcl
+        'gzip -1c /disk.raw > /tmp/disk.raw.gz && packer init ami.pkr.hcl
         && packer build -color=false -var name={{.NAME}} -var disk=/tmp/disk.raw.gz ami.pkr.hcl'
 
   push:
-    desc: Push the OCI image. Needs a docker login to Docker Hub
+    desc: Push the OCI image, and the boot files as the tag "disk". Needs a docker login to Docker Hub
     requires:
       vars: [TAG]
     cmds:
       - docker build --target os -t {{.IMAGE}}:latest -t {{.IMAGE}}:{{.TAG}} .
+      - docker build --target disk -t {{.IMAGE}}:disk -t {{.IMAGE}}:{{.TAG}}-disk .
       - docker push --all-tags {{.IMAGE}}
