@@ -10,17 +10,39 @@ It exists in the same three forms as ec2-memory-os:
 
 ## What happens at boot
 
-Disk 0 has the label `BOOT_CTRL` and holds GRUB. While `/memory-os.true` exists on it, GRUB boots the memory OS. One service then runs `boot.sh`:
+Disk 0 has the label `BOOT_CTRL` and holds GRUB. While `/memory-os.true` exists on it, GRUB boots the memory OS. One service then runs `boot.sh`, which reads `instances/<instance id>/` in S3:
 
-- `instances/<instance id>/install` exists in S3: wipe disk 1, unpack `IMAGE` onto it, copy its kernel and initrd to disk 0, delete `install` from S3, and boot the new OS.
-  - `TRANSITION=kexec`: boot it with kexec. `/memory-os.true` stays, so the next reboot goes through the memory OS again.
-  - `TRANSITION=reboot`: delete `/memory-os.true` and reboot. GRUB then boots disk 1 directly.
-- `install` is missing and disk 1 has an OS: boot it with kexec.
-- `install` is missing and disk 1 has no OS: stay in the memory OS.
+```
+├─ hold is there: stay in the memory OS and touch no disk. Every other file is ignored and left.
+├─ else an rc.local is found: run it in place of boot.sh.
+├─ else local is there, or none of hold, local and install: boot the OS on disk 1 by switchroot.
+│  │  install is ignored and left.
+│  └─ disk 1 has no OS: stay in the memory OS and say so.
+└─ else install is there: wipe disk 1, unpack IMAGE onto it, delete install from S3, and boot the
+   new OS by TRANSITION:
+   ├─ kexec: copy its kernel and initrd to disk 0 and boot them with kexec. /memory-os.true stays,
+   │  so the next reboot goes through the memory OS again.
+   ├─ reboot: copy its kernel and initrd to disk 0, delete /memory-os.true and reboot. GRUB then
+   │  boots disk 1 directly.
+   └─ switchroot: switch root to disk 1. The OS runs on the kernel of the memory OS.
+```
 
-If the metadata service, S3 or the registry cannot be reached (a network error, a time out, a download that breaks off, or an answer 5xx), the script says so on the serial console and runs again every 10 seconds. After 5 minutes it reboots the instance, and the memory OS tries again. Every other failure, such as a wrong definition, missing rights or an image without a kernel, stops the script at once: the instance stays in the memory OS and the serial console says why. In both cases `install` stays in S3, so the next boot of the memory OS tries again.
+The machine never deletes `hold` or `local`. `TRANSITION` applies only to the boot right after an install. Every other boot of disk 1 from the memory OS goes by switchroot, also for an OS that was installed by kexec or reboot.
+
+If the metadata service, S3 or the registry cannot be reached (a network error, a time out, a download that breaks off, or an answer 5xx), the script says so on the serial console and runs again every 10 seconds. After 5 minutes it reboots the instance, and the memory OS tries again. Every other failure, such as a wrong definition, missing rights, an image without a kernel for kexec or reboot, or an image without an init for switchroot, stops the script at once: the instance stays in the memory OS and the serial console says why. In both cases `install` stays in S3, so the next boot of the memory OS tries again.
 
 After `TRANSITION=reboot`, S3 is not read any more. To install again, create `/memory-os.true` on the `BOOT_CTRL` disk and reboot.
+
+Disk 1 has an OS when disk 0 has `/target-installed` and a disk has the label `TARGET_ROOT`. Each install deletes `/target-installed`, `/target-vmlinuz` and `/target-initrd.img` first and writes `/target-installed` last, so a half installed disk 1 is never booted. An install for switchroot writes no kernel to disk 0.
+
+### switchroot
+
+The memory OS does not load another kernel. It asks systemd (PID 1) to switch root to disk 1, and the systemd of the installed OS becomes PID 1:
+
+- The OS on disk 1 must have `/sbin/init` and `/usr/lib/systemd/systemd`. It needs no kernel or initrd in `/boot`.
+- The kernel and its command line stay those of the memory OS. That line has `selinux=0`.
+- The modules of the running kernel, `/lib/modules/$(uname -r)` of the memory OS, are copied to disk 1 when disk 1 has none for that kernel, so the OS can load drivers. In a merged `/usr` they go to `/usr/lib/modules`. Nothing else of the kernel files on disk 1 is touched.
+- systemd switches root only from an initrd, and then deletes the old root from RAM. It reads whether it is in an initrd from `/etc/initrd-release` when it starts. So `boot.sh` writes that file in the memory OS (never on disk 1), makes PID 1 run itself again (`systemctl daemon-reexec`), and isolates `ec2-install-boot-switch-root.target`. That stops every service of the memory OS. Then `switch-root.sh` kills what a stopped service left, takes the network down (links down, addresses flushed, so that systemd-networkd or NetworkManager of the OS start from a clean link and get their own DHCP lease), clears the udev database, and runs `systemctl switch-root /mnt/target`. The memory OS, about 420 MB in RAM, is freed.
 
 Disk 1 is the NVMe disk besides disk 0 that has the label `TARGET_ROOT`, not counting instance store. If two disks have it, the install fails. If no disk has it, disk 1 is a blank disk: one with no filesystem and no partition table. If there are more blank disks, it is the one with the first EBS device name (`sdb` before `sdc`). A disk that has anything on it and not the label `TARGET_ROOT` is never wiped. If no disk qualifies, the install fails and names the disks: wipe one (`wipefs -a`) or give it the label `TARGET_ROOT`.
 
@@ -60,10 +82,12 @@ my-bucket/
    └─ i-0abc123/
       ├─ definition.env       (optional) DEFINITION=web, or IMAGE, and TRANSITION
       ├─ rc.local             (optional)
-      └─ install              (empty; its presence means "install")
+      ├─ install              (empty; its presence means "install")
+      ├─ hold                 (empty; stay in the memory OS and touch no disk)
+      └─ local                (empty; boot the OS on disk 1, even when install is there)
 ```
 
-`TRANSITION` is `kexec` or `reboot`. Missing means `kexec`.
+`TRANSITION` is `kexec`, `reboot` or `switchroot`. Missing means `kexec`.
 
 The first of these that exists gives `IMAGE` and `TRANSITION`:
 
@@ -77,13 +101,13 @@ A `TRANSITION` in the file of the instance, alone or beside `DEFINITION`, wins o
 A mistake in these files is an error, never a reason to try the next file:
 
 - A definition without `IMAGE` makes the install fail.
-- In the file of an instance, a wrong `TRANSITION` or a line without `=` stops the boot service, even when no install is pending.
+- In the file of an instance, a wrong `TRANSITION` or a line without `=` stops the boot service, even when no install is pending. Only `hold` is read before that file.
 
 A key other than `IMAGE`, `TRANSITION` and `DEFINITION` is ignored, with a warning on the serial console (and on stderr for the CLI).
 
 `rc.local`: the first one found in the folder of the instance, the folder of its `DEFINITION` or else of its group-id tag, and `definitions/default/`. It runs as root in place of `boot.sh`. It can use `ec2-install-boot self` and `ec2-install-boot export`.
 
-`IMAGE` must be public, or in a private ECR repository (`<account>.dkr.ecr.<region>.amazonaws.com/...`), which the instance reads with a token it gets with its role. No other registry gets a login. The image must be for amd64, and bootable: `/boot` has `vmlinuz-<version>` and `initrd.img-<version>` or `initramfs-<version>.img`. A plain `ubuntu:26.04` has neither. The initrd must be able to mount root by label from an NVMe disk.
+`IMAGE` must be public, or in a private ECR repository (`<account>.dkr.ecr.<region>.amazonaws.com/...`), which the instance reads with a token it gets with its role. No other registry gets a login. The image must be for amd64. For kexec and reboot it must be bootable: `/boot` has `vmlinuz-<version>` and `initrd.img-<version>` or `initramfs-<version>.img`, and the initrd must be able to mount root by label from an NVMe disk. A plain `ubuntu:26.04` has neither. For switchroot it needs systemd instead (`/sbin/init` and `/usr/lib/systemd/systemd`): `ubuntu:26.04` with the packages `systemd` and `systemd-sysv` will do.
 
 ## The CLI
 
@@ -100,22 +124,28 @@ ec2-install-boot definition delete-rc-local web
 ec2-install-boot instance set i-0abc123 --definition web
 ec2-install-boot instance set i-0abc123 --image docker.io/me/my-os:2
 ec2-install-boot instance set i-0abc123 --transition reboot              # the IMAGE of the group or the default
-ec2-install-boot instance show i-0abc123 --group-id web    # the resolved values, and if an install is pending
+ec2-install-boot instance set i-0abc123 --transition switchroot
+ec2-install-boot instance show i-0abc123 --group-id web    # the resolved values, which files are there, what the next boot does
 ec2-install-boot instance install i-0abc123
 ec2-install-boot instance cancel i-0abc123
+ec2-install-boot instance hold i-0abc123          # creates hold
+ec2-install-boot instance clear-hold i-0abc123    # deletes hold
+ec2-install-boot instance local i-0abc123         # creates local
+ec2-install-boot instance clear-local i-0abc123   # deletes local
 ec2-install-boot instance delete i-0abc123
 ec2-install-boot instance set-rc-local i-0abc123 ./rc.local
 ec2-install-boot instance delete-rc-local i-0abc123
 ```
 
-`definition delete` and `instance delete` delete the whole folder. `show` cannot read the tags of the instance, so give it the group with `--group-id`.
+`definition delete` and `instance delete` delete the whole folder. `show` cannot read the tags of the instance, so give it the group with `--group-id`. Its lines `INSTALL`, `HOLD` and `LOCAL` say which of the three files are there, and `NEXT_BOOT` says what the next boot of the memory OS will do. It cannot see disk 1, so a boot of disk 1 reads "boot the OS on disk 1 by switchroot, or stay in the memory OS if disk 1 has none".
 
 ## Build and test
 
 ```
 task build   # writes out/vmlinuz, out/initrd.img, out/disk.raw and out/ec2-install-boot
 task test    # runs the unit tests, then installs and boots in QEMU with fakes of the metadata service, S3 and a registry
-             # It also installs the published Rocky 9, Rocky 10 and Ubuntu boot images from Docker Hub, and converts between them
+             # It also installs the published Rocky 9, Rocky 10 and Ubuntu boot images from Docker Hub, by each transition, and converts between them
+task qemu CASES="11 17"   # only some of the QEMU cases, by number (see test/boot.sh)
 ```
 
 The GitHub Action does both, and on `main` it pushes the OCI image as `latest` and `<commit>`, and `vmlinuz`, `initrd.img` and `disk.raw` alone as `disk` and `<commit>-disk`.

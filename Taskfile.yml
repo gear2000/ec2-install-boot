@@ -21,12 +21,14 @@ tasks:
       - docker build --progress plain --target unit --output type=cacheonly .
 
   qemu:
-    desc: Boot out/disk.raw in QEMU with an empty disk 1 and a fake metadata service, S3 and registry
+    desc: Boot out/disk.raw in QEMU with an empty disk 1 and a fake metadata service, S3 and registry. CASES picks cases by number, such as "1 11"
     cmds:
-      - docker build -q -t ec2-install-boot-target test/target
+      - docker build -q -t ec2-install-boot-target -f test/target/Dockerfile test
+      - docker build -q -t ec2-install-boot-nokernel -f test/nokernel/Dockerfile test
       - docker save -o out/target.tar ec2-install-boot-target
+      - docker save -o out/nokernel.tar ec2-install-boot-nokernel
       - docker build -q -f Dockerfile.test -t ec2-install-boot-test .
-      - docker run --rm --device /dev/kvm -e JOBS -v "{{.ROOT_DIR}}/out:/out:ro" -v "{{.ROOT_DIR}}/out/target.tar:/target.tar:ro" ec2-install-boot-test
+      - docker run --rm --device /dev/kvm -e JOBS -e CASES -v "{{.ROOT_DIR}}/out:/out:ro" ec2-install-boot-test
 
   ami:
     desc: Make an AMI from disk.raw with Packer. Needs AWS credentials and AWS_DEFAULT_REGION in the environment. DISK is the image that holds disk.raw (default the tag "disk") or a file such as out/disk.raw. NAME prefixes the AMI name and is the tag "project"

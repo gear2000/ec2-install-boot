@@ -19,7 +19,7 @@ type store interface {
 // definition is the content of a definition.env file.
 type definition struct {
 	Image      string
-	Transition string // kexec or reboot, empty when the file does not say
+	Transition string // kexec, reboot or switchroot, empty when the file does not say
 	Definition string // instance files only: a folder under definitions/
 }
 
@@ -67,8 +67,8 @@ func parseDefinition(key string, data []byte) (definition, error) {
 }
 
 func checkTransition(t string) error {
-	if t != "" && t != "kexec" && t != "reboot" {
-		return fmt.Errorf("TRANSITION is %q, it must be kexec or reboot", t)
+	if t != "" && t != "kexec" && t != "reboot" && t != "switchroot" {
+		return fmt.Errorf("TRANSITION is %q, it must be kexec, reboot or switchroot", t)
 	}
 	return nil
 }
@@ -100,6 +100,8 @@ type resolved struct {
 	Source     string // the file IMAGE and TRANSITION come from
 	RCLocal    string // the rc.local to run, empty for the script baked into the image
 	Install    bool   // the install file exists
+	Hold       bool   // the hold file exists: nothing else counts
+	Local      bool   // the local file exists: boot disk 1, install or not
 	Problem    string // why there is no Image
 }
 
@@ -108,13 +110,48 @@ func (r resolved) String() string {
 	if r.Install {
 		install = "pending"
 	}
-	return fmt.Sprintf("IMAGE=%s\nTRANSITION=%s\nSOURCE=%s\nRC_LOCAL=%s\nINSTALL=%s\nPROBLEM=%s\n",
-		r.Image, r.Transition, r.Source, r.RCLocal, install, r.Problem)
+	yes := map[bool]string{true: "yes", false: "no"}
+	return fmt.Sprintf("IMAGE=%s\nTRANSITION=%s\nSOURCE=%s\nRC_LOCAL=%s\nINSTALL=%s\nHOLD=%s\nLOCAL=%s\nPROBLEM=%s\nNEXT_BOOT=%s\n",
+		r.Image, r.Transition, r.Source, r.RCLocal, install, yes[r.Hold], yes[r.Local], r.Problem, r.next())
+}
+
+// next says what the next boot of the memory OS does, in the order the boot script reads S3.
+func (r resolved) next() string {
+	const disk1 = "boot the OS on disk 1 by switchroot, or stay in the memory OS if disk 1 has none"
+	switch {
+	case r.Hold:
+		return "stay in the memory OS and touch no disk (hold). Every other file is left as it is"
+	case r.RCLocal != "":
+		return "run " + r.RCLocal + " in place of the baked script"
+	case r.Local && r.Install:
+		return disk1 + " (local). install is left and ignored"
+	case r.Local:
+		return disk1 + " (local)"
+	case r.Install && r.Image == "":
+		return "fail and stay in the memory OS: " + r.Problem
+	case r.Install:
+		return "install " + r.Image + " on disk 1 and boot it by " + r.Transition
+	}
+	return disk1
 }
 
 // resolve applies the lookup order of the S3 convention to one instance.
 func resolve(ctx context.Context, s store, id, group string) (resolved, error) {
 	var r resolved
+	var err error
+	// The three files come first: with hold nothing else is read, so a broken definition.env
+	// cannot keep an instance from holding. A failed read is an error, never a missing file.
+	for _, f := range []struct {
+		name string
+		to   *bool
+	}{{"hold", &r.Hold}, {"local", &r.Local}, {"install", &r.Install}} {
+		if _, *f.to, err = s.get(ctx, instanceFolder(id)+"/"+f.name); err != nil {
+			return r, err
+		}
+	}
+	if r.Hold {
+		return r, nil
+	}
 	key := instanceFolder(id) + "/definition.env"
 	data, _, err := s.get(ctx, key)
 	if err != nil {
@@ -155,9 +192,7 @@ func resolve(ctx context.Context, s store, id, group string) (resolved, error) {
 			break
 		}
 	}
-
-	_, r.Install, err = s.get(ctx, instanceFolder(id)+"/install")
-	return r, err
+	return r, nil
 }
 
 // resolveImage returns the first definition that applies, and the file its IMAGE comes from.

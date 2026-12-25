@@ -27,21 +27,26 @@ const usage = `usage: ec2-install-boot COMMAND [--bucket BUCKET]
 The bucket can also come from EC2_INSTALL_BOOT_BUCKET.
 
   definition list
-  definition set NAME --image IMAGE [--transition kexec|reboot]
+  definition set NAME --image IMAGE [--transition kexec|reboot|switchroot]
   definition show NAME
   definition delete NAME                  delete the whole folder
   definition set-rc-local NAME FILE
   definition delete-rc-local NAME
 
-  instance set ID --definition NAME [--transition kexec|reboot]
-  instance set ID --image IMAGE [--transition kexec|reboot]
-  instance set ID --transition kexec|reboot
-  instance show ID [--group-id GROUP]     what the instance gets, and if an install is pending
+  instance set ID --definition NAME [--transition kexec|reboot|switchroot]
+  instance set ID --image IMAGE [--transition kexec|reboot|switchroot]
+  instance set ID --transition kexec|reboot|switchroot
+  instance show ID [--group-id GROUP]     what the instance gets, which of install, hold and
+                                          local are there, and what its next boot does
   instance delete ID                      delete the whole folder
   instance set-rc-local ID FILE
   instance delete-rc-local ID
   instance install ID                     install at the next boot of the memory OS
   instance cancel ID                      take the install back
+  instance hold ID                        stay in the memory OS and touch no disk
+  instance clear-hold ID
+  instance local ID                       boot the OS on disk 1, even with install there
+  instance clear-local ID
 
 On the instance, with the bucket from its tags:
 
@@ -227,7 +232,8 @@ func operate(ctx context.Context, open func(context.Context, string) (store, err
 	case "instance show":
 		flags.StringVar(&group, "group-id", "", "")
 	case "definition show", "definition delete", "definition delete-rc-local",
-		"instance delete", "instance delete-rc-local", "instance install", "instance cancel":
+		"instance delete", "instance delete-rc-local", "instance install", "instance cancel",
+		"instance hold", "instance clear-hold", "instance local", "instance clear-local":
 	default:
 		return fmt.Errorf("unknown command %q\n%s", command, usage)
 	}
@@ -331,6 +337,10 @@ func operate(ctx context.Context, open func(context.Context, string) (store, err
 		return s.put(ctx, folder+"/install", nil)
 	case "instance cancel":
 		return s.delete(ctx, folder+"/install")
+	case "instance hold", "instance local":
+		return s.put(ctx, folder+"/"+args[1], nil)
+	case "instance clear-hold", "instance clear-local":
+		return s.delete(ctx, folder+"/"+strings.TrimPrefix(args[1], "clear-"))
 	}
 	panic("no code for " + command)
 }

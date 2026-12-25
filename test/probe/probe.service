@@ -1,0 +1,10 @@
+[Unit]
+Description=Report the running system for the test
+
+[Service]
+Type=exec
+StandardOutput=journal+console
+ExecStart=/bin/sh /usr/local/sbin/probe
+
+[Install]
+WantedBy=multi-user.target

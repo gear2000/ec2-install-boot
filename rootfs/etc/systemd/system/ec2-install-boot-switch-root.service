@@ -1,0 +1,17 @@
+[Unit]
+Description=Hand over the network and switch root to the OS on disk 1
+DefaultDependencies=no
+AssertPathExists=/etc/initrd-release
+# udev is not stopped by an isolation, so it is stopped here, as initrd-udevadm-cleanup-db.service
+# does in an initrd.
+Conflicts=systemd-udevd.service systemd-udev-trigger.service systemd-udev-settle.service
+# A unit that stops is always stopped before a unit that starts, if one is ordered after the other.
+# So this runs when boot.sh has ended, and the services of the memory OS (everything after
+# basic.target), udev and the network have stopped.
+After=ec2-install-boot.service basic.target sockets.target amazon-ssm-agent.service
+After=systemd-networkd.service systemd-networkd.socket systemd-resolved.service systemd-timesyncd.service
+After=systemd-udevd.service systemd-udev-trigger.service systemd-udev-settle.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/ec2-install-boot/switch-root.sh

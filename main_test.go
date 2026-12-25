@@ -65,6 +65,9 @@ func TestParseDefinition(t *testing.T) {
 	if want := (definition{Image: "repo/a:1=$(rm x)", Transition: "reboot"}); err != nil || d != want {
 		t.Errorf("got %+v, %v", d, err)
 	}
+	if d, err := parseDefinition("f", []byte("TRANSITION=switchroot")); err != nil || d.Transition != "switchroot" {
+		t.Errorf("switchroot: got %+v, %v", d, err)
+	}
 	if want := "warning: f line 5: the unknown key \"TRANSISTION\" is ignored\nwarning: f line 6: the unknown key \"export A\" is ignored\n"; warnings.String() != want {
 		t.Errorf("warnings: %q", warnings.String())
 	}
@@ -132,8 +135,33 @@ func TestResolve(t *testing.T) {
 	if err != nil || !r.Install || r.RCLocal != "" || r.Problem == "" {
 		t.Errorf("only an install file: got %+v, %v", r, err)
 	}
-	// An S3 failure must never look like a missing file: the baked script wipes a disk.
-	for _, key := range []string{own, install, "instances/i-1/rc.local", "definitions/default/definition.env"} {
+	if want := "fail and stay in the memory OS: " + r.Problem; r.next() != want {
+		t.Errorf("only an install file: next boot %q", r.next())
+	}
+
+	// hold wins over everything, and nothing else is read: not even a broken definition.env.
+	held := fakeS3{"instances/i-1/hold": "", install: "", "instances/i-1/local": "", "instances/i-1/rc.local": "", own: "TRANSITION=halt"}
+	r, err = resolve(t.Context(), held, "i-1", "")
+	if err != nil || r != (resolved{Hold: true, Local: true, Install: true}) || !strings.HasPrefix(r.next(), "stay in the memory OS and touch no disk") {
+		t.Errorf("hold: got %+v, %v, next boot %q", r, err, r.next())
+	}
+	next := map[string]fakeS3{
+		"run instances/i-1/rc.local in place of the baked script": {"instances/i-1/local": "", "instances/i-1/rc.local": ""},
+		"boot the OS on disk 1 by switchroot, or stay in the memory OS if disk 1 has none (local). install is left and ignored": {
+			"instances/i-1/local": "", install: "", "definitions/default/definition.env": "IMAGE=default"},
+		"boot the OS on disk 1 by switchroot, or stay in the memory OS if disk 1 has none (local)": {"instances/i-1/local": ""},
+		"install default on disk 1 and boot it by switchroot":                                      {install: "", own: "TRANSITION=switchroot", "definitions/default/definition.env": "IMAGE=default"},
+		"boot the OS on disk 1 by switchroot, or stay in the memory OS if disk 1 has none":         {own: "TRANSITION=reboot", "definitions/default/definition.env": "IMAGE=default"},
+	}
+	for want, s := range next {
+		if r, err := resolve(t.Context(), s, "i-1", ""); err != nil || r.next() != want {
+			t.Errorf("%v: next boot %q, %v, want %q", s, r.next(), err, want)
+		}
+	}
+
+	// An S3 failure must never look like a missing file: the baked script wipes a disk, and hold
+	// must never turn into an install.
+	for _, key := range []string{own, install, "instances/i-1/hold", "instances/i-1/local", "instances/i-1/rc.local", "definitions/default/definition.env"} {
 		if _, err := resolve(t.Context(), fakeS3{key: "S3 IS DOWN"}, "i-1", ""); err == nil {
 			t.Errorf("S3 is down for %s: no error", key)
 		}
@@ -160,16 +188,28 @@ func TestCommands(t *testing.T) {
 		{"definition set-rc-local web " + script, ""},
 		{"definition show web", "IMAGE=a/b:1\nTRANSITION=reboot\nRC_LOCAL=definitions/web/rc.local\n"},
 		{"instance set i-1 --definition web --transition kexec", ""},
-		{"instance show i-1", "IMAGE=a/b:1\nTRANSITION=kexec\nSOURCE=definitions/web/definition.env\nRC_LOCAL=definitions/web/rc.local\nINSTALL=none\nPROBLEM=\n"},
-		{"instance set i-1 --transition kexec", ""},
-		{"instance show i-1 --group-id web", "IMAGE=a/b:1\nTRANSITION=kexec\nSOURCE=definitions/web/definition.env\nRC_LOCAL=definitions/web/rc.local\nINSTALL=none\nPROBLEM=\n"},
+		{"instance show i-1", "IMAGE=a/b:1\nTRANSITION=kexec\nSOURCE=definitions/web/definition.env\nRC_LOCAL=definitions/web/rc.local\nINSTALL=none\nHOLD=no\nLOCAL=no\n" +
+			"PROBLEM=\nNEXT_BOOT=run definitions/web/rc.local in place of the baked script\n"},
+		{"instance set i-1 --transition switchroot", ""},
+		{"instance show i-1 --group-id web", "IMAGE=a/b:1\nTRANSITION=switchroot\nSOURCE=definitions/web/definition.env\nRC_LOCAL=definitions/web/rc.local\nINSTALL=none\nHOLD=no\nLOCAL=no\n" +
+			"PROBLEM=\nNEXT_BOOT=run definitions/web/rc.local in place of the baked script\n"},
 		{"instance set i-1 --definition web", ""},
 		{"instance install i-1", ""},
-		{"instance show i-1", "IMAGE=a/b:1\nTRANSITION=reboot\nSOURCE=definitions/web/definition.env\nRC_LOCAL=definitions/web/rc.local\nINSTALL=pending\nPROBLEM=\n"},
-		{"instance cancel i-1", ""},
 		{"definition delete-rc-local web", ""},
+		{"instance show i-1", "IMAGE=a/b:1\nTRANSITION=reboot\nSOURCE=definitions/web/definition.env\nRC_LOCAL=\nINSTALL=pending\nHOLD=no\nLOCAL=no\n" +
+			"PROBLEM=\nNEXT_BOOT=install a/b:1 on disk 1 and boot it by reboot\n"},
+		{"instance local i-1", ""},
+		{"instance hold i-1", ""},
+		{"instance show i-1", "IMAGE=\nTRANSITION=\nSOURCE=\nRC_LOCAL=\nINSTALL=pending\nHOLD=yes\nLOCAL=yes\n" +
+			"PROBLEM=\nNEXT_BOOT=stay in the memory OS and touch no disk (hold). Every other file is left as it is\n"},
+		{"instance clear-hold i-1", ""},
+		{"instance show i-1", "IMAGE=a/b:1\nTRANSITION=reboot\nSOURCE=definitions/web/definition.env\nRC_LOCAL=\nINSTALL=pending\nHOLD=no\nLOCAL=yes\n" +
+			"PROBLEM=\nNEXT_BOOT=boot the OS on disk 1 by switchroot, or stay in the memory OS if disk 1 has none (local). install is left and ignored\n"},
+		{"instance clear-local i-1", ""},
+		{"instance cancel i-1", ""},
 		{"instance delete i-1", ""},
-		{"instance show i-1 --group-id web --bucket c", "IMAGE=a/b:1\nTRANSITION=reboot\nSOURCE=definitions/web/definition.env\nRC_LOCAL=\nINSTALL=none\nPROBLEM=\n"},
+		{"instance show i-1 --group-id web --bucket c", "IMAGE=a/b:1\nTRANSITION=reboot\nSOURCE=definitions/web/definition.env\nRC_LOCAL=\nINSTALL=none\nHOLD=no\nLOCAL=no\n" +
+			"PROBLEM=\nNEXT_BOOT=boot the OS on disk 1 by switchroot, or stay in the memory OS if disk 1 has none\n"},
 		{"definition delete web", ""},
 		{"definition list", "default\n"},
 		// Deleting what does not exist succeeds, as in S3.
@@ -190,7 +230,8 @@ func TestCommands(t *testing.T) {
 		"instance set i-1 --definition web", "instance set i-1 --definition default --image a", "instance set web --image a",
 		"instance set i-1", "instance set i-1 --transition halt", "instance set i-1 --definition default --transition halt",
 		"definition set web --transition reboot",
-		"instance install", "instance start i-1",
+		"instance install", "instance start i-1", "instance hold", "instance local web", "instance clear-hold i-1 i-2",
+		"definition set web --image a --transition switch-root",
 	} {
 		if _, err := run(line); err == nil {
 			t.Errorf("%s: no error", line)

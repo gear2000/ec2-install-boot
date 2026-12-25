@@ -1,10 +1,11 @@
 // fake is the metadata service, S3 and an OCI registry for the QEMU test, on one port per instance.
 //
-// usage: fake S3_DIR IMAGE.tar
+// usage: fake S3_DIR TARGET.tar NOKERNEL.tar
 //
 // Port 9000+N is the network of the instance i-N. The bucket my-bucket is the directory S3_DIR.
 // While S3_DIR/instances/i-N/S3-IS-DOWN exists, S3 answers i-N with 503.
-// The registry has the image of IMAGE.tar as "target", and an image without files as "empty".
+// The registry has the image of TARGET.tar as "target", that of NOKERNEL.tar as "nokernel", and
+// an image without files as "empty".
 package main
 
 import (
@@ -26,7 +27,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
 )
 
-const instances = 10
+const instances = 20
 
 func main() {
 	dir := os.Args[1]
@@ -38,11 +39,15 @@ func main() {
 		mux.Handle("/my-bucket/", http.StripPrefix("/my-bucket/", bucket(dir, fmt.Sprintf("i-%d", n))))
 		go func() { log.Fatal(http.ListenAndServe(fmt.Sprintf(":%d", 9000+n), mux)) }()
 	}
-	target, err := tarball.ImageFromPath(os.Args[2], nil)
-	if err != nil {
-		log.Fatal(err)
+	repos := map[string]v1.Image{"empty": empty.Image}
+	for i, repo := range []string{"target", "nokernel"} {
+		img, err := tarball.ImageFromPath(os.Args[2+i], nil)
+		if err != nil {
+			log.Fatal(err)
+		}
+		repos[repo] = img
 	}
-	for repo, img := range map[string]v1.Image{"target": target, "empty": empty.Image} {
+	for repo, img := range repos {
 		ref, err := name.ParseReference("localhost:9001/" + repo)
 		if err != nil {
 			log.Fatal(err)
