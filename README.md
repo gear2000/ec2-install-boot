@@ -440,7 +440,8 @@ What the commands promise:
   `install` is still there, and say so. What your own scripts do to a disk, no command can see.
 - `hold`, `local` and `clear-install` write first and look afterwards: nothing keeps you from stopping a machine.
 - Every other command that can wipe or reboot checks all instances, both images and the right to reboot before
-  its first write. Then it goes from one instance to the next. If one fails, it names those that are left.
+  its first write. It refuses an instance that does not read this bucket. Then it goes from one instance to the next. If
+  one fails, it names those that are left.
 - `--yes` is needed to install or reboot more than one instance, to let an older `install` run, to reboot an instance
   that is on hold, and to replace a script.
 - `script delete` refuses while a list of a definition or an instance names the script.
@@ -529,6 +530,10 @@ HVM, with ENA and boot mode `legacy-bios`. Its disks are deleted when the instan
 
 - `/dev/xvda`: disk 0, 2 GB gp3, from `disk.raw`: GRUB, stage 0 and `/stage0.true`. No stage 1.
 - `/dev/sdb`: disk 1, 8 GB gp3, empty.
+
+Stage 0 comes only with the AMI: an install never changes it. For a new stage 0, make a new AMI and launch new machines
+from it. `STAGE0_COMMIT` in `instance show` says which one a machine has. An older stage 0 ignores the keys that it does
+not know, with a warning: it installs without your scripts.
 
 Old AMIs and their snapshots stay until you delete them. The GitHub Action does not make the AMI: it has no AWS
 credentials.

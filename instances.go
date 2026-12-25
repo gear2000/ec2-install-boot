@@ -325,8 +325,12 @@ func riskier(name string, set bool) func(context.Context, *call) error {
 			case c.reboot && m.state != "running":
 				refuse("it is " + m.state + ", so it cannot be rebooted")
 			}
+			// It does not read this bucket, so what its next boot does cannot be seen here.
+			if b := c.blind(m); b != "" {
+				refuse(b)
+			}
 			if name == "install" {
-				for _, p := range c.problems(m) {
+				for _, p := range m.mistakes() {
 					refuse(p)
 				}
 				for _, key := range []string{"STAGE1_IMAGE", "STAGE2_IMAGE"} {
@@ -444,14 +448,15 @@ func instanceSet(ctx context.Context, c *call) error {
 }
 
 // instanceForget deletes install first and hold last: if it stops in the middle, or the instance boots
-// just then, a held instance never installs.
+// just then, a held instance never installs. A hold does not hold an instance whose tag names another
+// bucket, or none.
 func instanceForget(ctx context.Context, c *call) error {
 	machines, err := c.look(ctx, c.args)
 	if err != nil {
 		return fmt.Errorf("nothing was deleted: %w", err)
 	}
 	for _, m := range machines {
-		if m.known && m.live() && (m.hold || m.install) {
+		if m.known && m.live() && m.instance.bucket == c.name && (m.hold || m.install) {
 			return fmt.Errorf("nothing was deleted: %s is %s and has hold or install. Run clear-install and clear-hold first", m.label(), m.state)
 		}
 	}

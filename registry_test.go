@@ -56,13 +56,13 @@ func closedPort(t *testing.T) string {
 	return strings.TrimPrefix(server.URL, "http://")
 }
 
-// push puts a small image into the registry at host and returns its name.
+// push puts a small image into the registry at host and returns its name. Its layer is larger than the buffers of a download.
 func push(t *testing.T, image string) string {
 	ref, err := name.ParseReference(image)
 	if err != nil {
 		t.Fatal(err)
 	}
-	img, err := random.Image(1024, 1)
+	img, err := random.Image(1<<20, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,6 +206,27 @@ func TestExportStall(t *testing.T) {
 	if out.Len() != 0 {
 		t.Errorf("wrote %d bytes, and the registry sent none", out.Len())
 	}
+}
+
+// The time in which nobody takes the data is no stall of the registry: stage 0 formats disk 1 at the first bytes.
+func TestExportSlowDisk(t *testing.T) {
+	stallTimeout = time.Second
+	t.Cleanup(func() { stallTimeout = 2 * time.Minute })
+	host := serve(t, newRegistry().ServeHTTP)
+	if err := export(t.Context(), push(t, host+"/x:1"), &slowDisk{}); err != nil {
+		t.Errorf("got %v", err)
+	}
+}
+
+// slowDisk takes its first data only after twice the time that a stall may last.
+type slowDisk struct{ ready bool }
+
+func (d *slowDisk) Write(p []byte) (int, error) {
+	if !d.ready {
+		time.Sleep(2 * stallTimeout)
+		d.ready = true
+	}
+	return len(p), nil
 }
 
 // A private ECR registry gets a token from ECR, in the region of its host name. Others get no login.

@@ -36,9 +36,9 @@ func (b bucket) put(ctx context.Context, key string, data []byte, over *object) 
 	_, err := b.client.PutObject(ctx, in)
 	var response *smithyhttp.ResponseError
 	if over != nil && errors.As(err, &response) {
-		switch response.HTTPStatusCode() {
-		// 404: the object that was read is gone.
-		case http.StatusPreconditionFailed, http.StatusConflict, http.StatusNotFound:
+		status := response.HTTPStatusCode()
+		// 404: the object that was read is gone. If there was none, it is the bucket that does not exist.
+		if status == http.StatusPreconditionFailed || status == http.StatusConflict || status == http.StatusNotFound && over.found {
 			return changedError(key)
 		}
 	}

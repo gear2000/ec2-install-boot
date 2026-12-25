@@ -363,6 +363,10 @@ func TestSaferCommands(t *testing.T) {
 	w.ok("instance clear-install i-1", "install is removed", "An install that runs now goes on")
 	w.has("instances/i-1/install", false)
 
+	// A bucket that does not exist: no file is there, so the command must not say that the instance is held.
+	w.refused("instance hold i-1 --bucket other", "NoSuchBucket", "Check --bucket")
+	w.refused("instance local i-1 --bucket other --reboot", "NoSuchBucket", "nothing was rebooted")
+
 	// A typing mistake, and an instance that reads another bucket: the file is there, and does nothing.
 	w.fails("instance hold i-99", "EC2 does not know it", "no effect")
 	w.Instances["i-2"].Tags["ec2-install-boot-bucket"] = "other"
@@ -436,6 +440,16 @@ func TestRiskierCommands(t *testing.T) {
 	w.refused("instance install i-1 i-a1", "this is for 2 instances", "INSTANCE_ID", "--yes")
 	w.ok("instance install i-1 i-1") // the same instance
 	w.ok("instance clear-install i-1")
+
+	// An instance that reads another bucket: an install may be pending there, and nobody can see it from here.
+	w.Instances["i-a6"] = fakeaws.New("")
+	w.Instances["i-a6"].Tags["ec2-install-boot-bucket"] = "other"
+	for _, c := range []string{"reboot i-a6", "clear-hold i-a6", "clear-hold i-a6 --reboot", "clear-local i-a6 --reboot"} {
+		w.refused("instance "+c+" --yes", "i-a6: its tag ec2-install-boot-bucket names another bucket, other")
+	}
+	// A hold that was written here by mistake does not hold it, so forget may delete it.
+	w.fails("instance hold i-a6", "no effect")
+	w.ok("instance forget i-a6", "deleted 1 files: hold")
 
 	// The images. What nobody can tell does not stop an install, what is missing does.
 	w.ok("instance set i-1 --stage2-image " + w.two + "x")

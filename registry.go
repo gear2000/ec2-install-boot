@@ -96,15 +96,15 @@ func export(ctx context.Context, image string, out io.Writer) error {
 	defer cancel(nil)
 	stalled := time.AfterFunc(stallTimeout, func() { cancel(errStalled) })
 	defer stalled.Stop()
-	err = pull(ctx, ref, out, func() { stalled.Reset(stallTimeout) })
+	err = pull(ctx, ref, out, stalled)
 	if err != nil && context.Cause(ctx) == errStalled {
 		return fmt.Errorf("%s: %w", image, errStalled)
 	}
 	return err
 }
 
-// pull writes the files of the image to out, and calls alive each time data arrives.
-func pull(ctx context.Context, ref name.Reference, out io.Writer, alive func()) error {
+// pull writes the files of the image to out. The timer stalled runs only while it waits for the registry.
+func pull(ctx context.Context, ref name.Reference, out io.Writer, stalled *time.Timer) error {
 	auth, err := registryAuth(ctx, ref)
 	if err != nil {
 		return err
@@ -115,7 +115,7 @@ func pull(ctx context.Context, ref name.Reference, out io.Writer, alive func()) 
 	}
 	files := mutate.Extract(img)
 	defer files.Close()
-	in := bufio.NewReader(onRead{files, alive})
+	in := bufio.NewReader(timedReader{files, stalled})
 	// Extract writes the end of a tar, 1024 zero bytes, also when it could not read the first layer. They
 	// must not go out: stage 0 wipes disk 1 at the first bytes.
 	if _, err := in.Peek(1025); err != nil && err != io.EOF {
@@ -125,17 +125,17 @@ func pull(ctx context.Context, ref name.Reference, out io.Writer, alive func()) 
 	return err
 }
 
-// onRead calls alive after each read that returned data, and marks read errors with errBrokeOff.
-type onRead struct {
+// timedReader gives each read the whole time of the timer. Between two reads the timer stands still: the disk may take
+// long, as at the first bytes, when stage 0 formats disk 1. It marks read errors with errBrokeOff.
+type timedReader struct {
 	io.Reader
-	alive func()
+	stalled *time.Timer
 }
 
-func (r onRead) Read(p []byte) (int, error) {
+func (r timedReader) Read(p []byte) (int, error) {
+	r.stalled.Reset(stallTimeout)
 	n, err := r.Reader.Read(p)
-	if n > 0 {
-		r.alive()
-	}
+	r.stalled.Stop()
 	if err != nil && err != io.EOF {
 		err = fmt.Errorf("%w: %w", errBrokeOff, err)
 	}
