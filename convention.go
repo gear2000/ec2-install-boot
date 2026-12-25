@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 )
 
@@ -38,20 +39,20 @@ func instanceFolder(id string) string     { return "instances/" + id }
 // errDefinition marks a definition that is missing or wrong, as opposed to S3 not answering.
 var errDefinition = errors.New("no usable definition")
 
-// parseDefinition reads KEY=value lines as text. Blank lines and # comments are skipped.
-// An unknown key is an error, so that a misspelled TRANSITION does not silently mean kexec.
-func parseDefinition(data []byte) (definition, error) {
+// parseDefinition reads KEY=value lines of the file key as text. Blank lines and # comments are
+// skipped. An unknown key is ignored with a warning on stderr.
+func parseDefinition(key string, data []byte) (definition, error) {
 	var d definition
 	for i, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		key, value, ok := strings.Cut(line, "=")
+		name, value, ok := strings.Cut(line, "=")
 		if !ok {
 			return d, fmt.Errorf("line %d is not KEY=value: %q", i+1, line)
 		}
-		switch key {
+		switch name {
 		case "IMAGE":
 			d.Image = value
 		case "TRANSITION":
@@ -59,7 +60,7 @@ func parseDefinition(data []byte) (definition, error) {
 		case "DEFINITION":
 			d.Definition = value
 		default:
-			return d, fmt.Errorf("line %d has an unknown key %q", i+1, key)
+			log.Printf("warning: %s line %d: the unknown key %q is ignored", key, i+1, name)
 		}
 	}
 	return d, checkTransition(d.Transition)
@@ -79,7 +80,7 @@ func readDefinition(ctx context.Context, s store, name string) (d definition, ke
 	if err != nil || !found {
 		return d, key, false, err
 	}
-	d, err = parseDefinition(data)
+	d, err = parseDefinition(key, data)
 	if err == nil && d.Definition != "" {
 		err = errors.New("DEFINITION is only for instance files")
 	}
@@ -119,7 +120,7 @@ func resolve(ctx context.Context, s store, id, group string) (resolved, error) {
 	if err != nil {
 		return r, err
 	}
-	own, err := parseDefinition(data)
+	own, err := parseDefinition(key, data)
 	if err != nil {
 		return r, fmt.Errorf("%s: %w", key, err)
 	}
@@ -159,15 +160,21 @@ func resolve(ctx context.Context, s store, id, group string) (resolved, error) {
 	return r, err
 }
 
-// resolveImage returns the first definition that applies, and the file it comes from.
-// IMAGE and TRANSITION always come from the same file.
+// resolveImage returns the first definition that applies, and the file its IMAGE comes from.
+// A TRANSITION in the file of the instance wins over the TRANSITION of that definition.
 func resolveImage(ctx context.Context, s store, own definition, ownKey, group string) (definition, string, error) {
 	if own.Image != "" {
 		return own, ownKey, nil
 	}
+	d, key, err := findDefinition(ctx, s, own, ownKey, group)
 	if own.Transition != "" {
-		return own, "", fmt.Errorf("%w: %s has TRANSITION without IMAGE", errDefinition, ownKey)
+		d.Transition = own.Transition
 	}
+	return d, key, err
+}
+
+// findDefinition returns the definition that DEFINITION names, or else that of the group, or else the default.
+func findDefinition(ctx context.Context, s store, own definition, ownKey, group string) (definition, string, error) {
 	if own.Definition != "" {
 		d, key, found, err := readDefinition(ctx, s, own.Definition)
 		if err == nil && !found {

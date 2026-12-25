@@ -2,7 +2,8 @@
 //
 // usage: fake S3_DIR IMAGE.tar
 //
-// Port 900N is the network of the instance i-N. The bucket my-bucket is the directory S3_DIR.
+// Port 9000+N is the network of the instance i-N. The bucket my-bucket is the directory S3_DIR.
+// While S3_DIR/instances/i-N/S3-IS-DOWN exists, S3 answers i-N with 503.
 // The registry has the image of IMAGE.tar as "target", and an image without files as "empty".
 package main
 
@@ -25,7 +26,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
 )
 
-const instances = 8
+const instances = 10
 
 func main() {
 	dir := os.Args[1]
@@ -34,8 +35,8 @@ func main() {
 		mux := http.NewServeMux()
 		mux.Handle("/v2/", images)
 		mux.Handle("/latest/", metadata(fmt.Sprintf("i-%d", n)))
-		mux.Handle("/my-bucket/", http.StripPrefix("/my-bucket/", bucket(dir)))
-		go func() { log.Fatal(http.ListenAndServe(fmt.Sprintf(":900%d", n), mux)) }()
+		mux.Handle("/my-bucket/", http.StripPrefix("/my-bucket/", bucket(dir, fmt.Sprintf("i-%d", n))))
+		go func() { log.Fatal(http.ListenAndServe(fmt.Sprintf(":%d", 9000+n), mux)) }()
 	}
 	target, err := tarball.ImageFromPath(os.Args[2], nil)
 	if err != nil {
@@ -90,10 +91,14 @@ func metadata(id string) http.HandlerFunc {
 }
 
 // bucket has the two S3 calls the boot script makes. The credentials must be those of the role.
-func bucket(dir string) http.HandlerFunc {
+func bucket(dir, id string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		key := filepath.Join(dir, filepath.Clean("/"+r.URL.Path))
 		log.Print(r.Method, " ", r.URL.Path)
+		if _, err := os.Stat(filepath.Join(dir, "instances", id, "S3-IS-DOWN")); err == nil {
+			fail(w, http.StatusServiceUnavailable, "ServiceUnavailable")
+			return
+		}
 		if !strings.Contains(r.Header.Get("Authorization"), "Credential=AKIDFROMROLE/") ||
 			!strings.Contains(r.Header.Get("Authorization"), "/eu-west-1/s3/") {
 			fail(w, http.StatusForbidden, "AccessDenied")

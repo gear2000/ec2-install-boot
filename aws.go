@@ -3,17 +3,23 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
+	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/feature/ec2/imds"
+	"github.com/aws/aws-sdk-go-v2/service/ecr"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/google/go-containerregistry/pkg/name"
 )
 
 type bucket struct {
@@ -132,4 +138,34 @@ func readMetadata(ctx context.Context, c *imds.Client, path string) (value strin
 		return "", false, fmt.Errorf("read instance metadata %s: %w", path, err)
 	}
 	return string(data), true, nil
+}
+
+// ecrHost matches the host of a private ECR registry. The match is its region.
+var ecrHost = regexp.MustCompile(`^[0-9]{12}\.dkr\.ecr\.([a-z0-9-]+)\.amazonaws\.com$`)
+
+// registryAuth is no login, except for a private ECR registry: its token comes from the AWS
+// credentials, on the instance those of the instance role.
+func registryAuth(ctx context.Context, ref name.Reference) (authn.Authenticator, error) {
+	host := ref.Context().RegistryStr()
+	region := ecrHost.FindStringSubmatch(host)
+	if region == nil {
+		return authn.Anonymous, nil
+	}
+	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(region[1]))
+	if err != nil {
+		return nil, err
+	}
+	out, err := ecr.NewFromConfig(cfg).GetAuthorizationToken(ctx, &ecr.GetAuthorizationTokenInput{})
+	if err != nil {
+		return nil, fmt.Errorf("get a token for %s: %w", host, err)
+	}
+	if len(out.AuthorizationData) == 0 || out.AuthorizationData[0].AuthorizationToken == nil {
+		return nil, fmt.Errorf("get a token for %s: ECR sent none", host)
+	}
+	token, err := base64.StdEncoding.DecodeString(*out.AuthorizationData[0].AuthorizationToken)
+	if err != nil {
+		return nil, fmt.Errorf("get a token for %s: %w", host, err)
+	}
+	user, password, _ := strings.Cut(string(token), ":")
+	return &authn.Basic{Username: user, Password: password}, nil
 }

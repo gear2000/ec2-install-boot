@@ -43,6 +43,17 @@ tasks:
         'gzip -1c /disk.raw > /tmp/disk.raw.gz && packer init ami.pkr.hcl
         && packer build -color=false -var name={{.NAME}} -var disk=/tmp/disk.raw.gz ami.pkr.hcl'
 
+  copy-to-ecr:
+    desc: Copy the image SRC to DST in a private ECR repository, <account>.dkr.ecr.<region>.amazonaws.com/<repository>:<tag>. Needs AWS credentials in the environment
+    requires:
+      vars: [SRC, DST]
+    cmds:
+      - >-
+        docker run --rm -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN amazon/aws-cli:2.44.8
+        ecr get-login-password --region "$(echo '{{.DST}}' | cut -d . -f 4)" |
+        docker run -i --rm -e SRC='{{.SRC}}' -e DST='{{.DST}}' --entrypoint sh gcr.io/go-containerregistry/crane/debug:v0.22.1
+        -c 'crane auth login -u AWS --password-stdin "${DST%%/*}" && crane copy "$SRC" "$DST"'
+
   push:
     desc: Push the OCI image, and the boot files as the tag "disk". Needs a docker login to Docker Hub
     requires:

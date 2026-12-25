@@ -2,13 +2,30 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
+	"io/fs"
+	"log"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/registry"
+	"github.com/google/go-containerregistry/pkg/v1/random"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
 )
 
 type fakeS3 map[string]string
@@ -40,12 +57,19 @@ func (f fakeS3) list(_ context.Context, prefix string) ([]string, error) {
 }
 
 func TestParseDefinition(t *testing.T) {
-	d, err := parseDefinition([]byte("# comment\r\n\n IMAGE=repo/a:1=$(rm x)\r\nTRANSITION=reboot"))
+	var warnings strings.Builder
+	log.SetOutput(&warnings)
+	log.SetFlags(0)
+	t.Cleanup(func() { log.SetOutput(os.Stderr); log.SetFlags(log.LstdFlags) })
+	d, err := parseDefinition("f", []byte("# comment\r\n\n IMAGE=repo/a:1=$(rm x)\r\nTRANSITION=reboot\nTRANSISTION=kexec\nexport A=b"))
 	if want := (definition{Image: "repo/a:1=$(rm x)", Transition: "reboot"}); err != nil || d != want {
 		t.Errorf("got %+v, %v", d, err)
 	}
-	for _, bad := range []string{"IMAGE", "TRANSISTION=reboot", "TRANSITION=halt", "export IMAGE=a"} {
-		if _, err := parseDefinition([]byte(bad)); err == nil {
+	if want := "warning: f line 5: the unknown key \"TRANSISTION\" is ignored\nwarning: f line 6: the unknown key \"export A\" is ignored\n"; warnings.String() != want {
+		t.Errorf("warnings: %q", warnings.String())
+	}
+	for _, bad := range []string{"IMAGE", "TRANSITION=halt"} {
+		if _, err := parseDefinition("f", []byte(bad)); err == nil {
 			t.Errorf("%q was accepted", bad)
 		}
 	}
@@ -75,7 +99,11 @@ func TestResolve(t *testing.T) {
 		{"group without a folder", "nope", nil, "default", "kexec", "definitions/default/definition.env", "definitions/default/rc.local", ""},
 		{"own rc.local wins", "web", fakeS3{"instances/i-1/rc.local": ""}, "web", "reboot", "definitions/web/definition.env", "instances/i-1/rc.local", ""},
 		{"DEFINITION without a folder does not fall back", "web", fakeS3{own: "DEFINITION=nope"}, "", "", "", "definitions/default/rc.local", "nope"},
-		{"TRANSITION alone", "web", fakeS3{own: "TRANSITION=reboot"}, "", "", "", "definitions/web/rc.local", "without IMAGE"},
+		{"TRANSITION alone wins over that of the group", "web", fakeS3{own: "TRANSITION=kexec"}, "web", "kexec", "definitions/web/definition.env", "definitions/web/rc.local", ""},
+		{"TRANSITION alone wins over that of the default", "", fakeS3{own: "TRANSITION=reboot"}, "default", "reboot", "definitions/default/definition.env", "definitions/default/rc.local", ""},
+		{"TRANSITION beside DEFINITION wins over that of the definition", "web", fakeS3{own: "DEFINITION=db\nTRANSITION=reboot"}, "db", "reboot", "definitions/db/definition.env", "definitions/default/rc.local", ""},
+		{"an unknown key is ignored", "web", fakeS3{own: "DEFINITION=db\nFOO=1", "definitions/db/definition.env": "IMAGE=db\nBAR=2"}, "db", "kexec", "definitions/db/definition.env", "definitions/default/rc.local", ""},
+		{"TRANSITION beside a missing DEFINITION does not fall back", "web", fakeS3{own: "DEFINITION=nope\nTRANSITION=reboot"}, "", "", "", "definitions/default/rc.local", "nope"},
 		{"a definition without IMAGE does not fall back", "bad", fakeS3{"definitions/bad/definition.env": "TRANSITION=kexec"}, "", "", "", "definitions/default/rc.local", "IMAGE is missing"},
 	}
 	for _, tt := range tests {
@@ -131,6 +159,10 @@ func TestCommands(t *testing.T) {
 		{"definition list", "default\nweb\n"},
 		{"definition set-rc-local web " + script, ""},
 		{"definition show web", "IMAGE=a/b:1\nTRANSITION=reboot\nRC_LOCAL=definitions/web/rc.local\n"},
+		{"instance set i-1 --definition web --transition kexec", ""},
+		{"instance show i-1", "IMAGE=a/b:1\nTRANSITION=kexec\nSOURCE=definitions/web/definition.env\nRC_LOCAL=definitions/web/rc.local\nINSTALL=none\nPROBLEM=\n"},
+		{"instance set i-1 --transition kexec", ""},
+		{"instance show i-1 --group-id web", "IMAGE=a/b:1\nTRANSITION=kexec\nSOURCE=definitions/web/definition.env\nRC_LOCAL=definitions/web/rc.local\nINSTALL=none\nPROBLEM=\n"},
 		{"instance set i-1 --definition web", ""},
 		{"instance install i-1", ""},
 		{"instance show i-1", "IMAGE=a/b:1\nTRANSITION=reboot\nSOURCE=definitions/web/definition.env\nRC_LOCAL=definitions/web/rc.local\nINSTALL=pending\nPROBLEM=\n"},
@@ -156,6 +188,8 @@ func TestCommands(t *testing.T) {
 		"definition set web", "definition set web --image a --transition halt", "definition set a/b --image a",
 		"definition show web", "definition set web --image a --definition default",
 		"instance set i-1 --definition web", "instance set i-1 --definition default --image a", "instance set web --image a",
+		"instance set i-1", "instance set i-1 --transition halt", "instance set i-1 --definition default --transition halt",
+		"definition set web --transition reboot",
 		"instance install", "instance start i-1",
 	} {
 		if _, err := run(line); err == nil {
@@ -168,5 +202,145 @@ func TestCommands(t *testing.T) {
 	t.Setenv("EC2_INSTALL_BOOT_BUCKET", "")
 	if _, err := run("definition list"); err == nil {
 		t.Error("no bucket: no error")
+	}
+}
+
+// answer is a server that answers every request with status.
+func answer(t *testing.T, status int) string {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) }))
+	t.Cleanup(server.Close)
+	return server.URL
+}
+
+// closedPort is an address where nothing listens.
+func closedPort(t *testing.T) string {
+	server := httptest.NewServer(nil)
+	server.Close()
+	return server.URL
+}
+
+// The boot script tries again only after network errors, time outs and server errors.
+func TestUnreachable(t *testing.T) {
+	s3At := func(url string) bucket {
+		cfg := aws.Config{Region: "eu-west-1", Credentials: credentials.NewStaticCredentialsProvider("a", "b", ""),
+			BaseEndpoint: aws.String(url), RetryMaxAttempts: 1}
+		return bucket{"b", s3.NewFromConfig(cfg, func(o *s3.Options) { o.UsePathStyle = true })}
+	}
+	exportFrom := func(url string) error {
+		return export(t.Context(), strings.TrimPrefix(url, "http://")+"/x:1", io.Discard)
+	}
+	registryURL := httptest.NewServer(registry.New(registry.Logger(log.New(io.Discard, "", 0))))
+	t.Cleanup(registryURL.Close)
+	ref, err := name.ParseReference(strings.TrimPrefix(registryURL.URL, "http://") + "/ok:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := random.Image(1024, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.Write(ref, img); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tt := range []struct {
+		name string
+		err  func() error
+		want bool
+	}{
+		{"S3 answers 503", func() error { _, _, err := s3At(answer(t, 503)).get(t.Context(), "k"); return err }, true},
+		{"S3 is not there", func() error { _, _, err := s3At(closedPort(t)).get(t.Context(), "k"); return err }, true},
+		{"S3 answers 403", func() error { _, _, err := s3At(answer(t, 403)).get(t.Context(), "k"); return err }, false},
+		{"the registry answers 503", func() error { return exportFrom(answer(t, 503)) }, true},
+		{"the registry is not there", func() error { return exportFrom(closedPort(t)) }, true},
+		{"the registry answers 401", func() error { return exportFrom(answer(t, 401)) }, false},
+		{"the image does not exist", func() error { return exportFrom(registryURL.URL) }, false},
+		{"stdout is closed", func() error {
+			return export(t.Context(), ref.String(), failingWriter{})
+		}, false},
+		{"time out", func() error { return fmt.Errorf("x: %w", context.DeadlineExceeded) }, true},
+		{"a bad image name", func() error { return export(t.Context(), "UPPER/x", io.Discard) }, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.err()
+			if err == nil || unreachable(err) != tt.want {
+				t.Errorf("unreachable(%v) is not %v", err, tt.want)
+			}
+		})
+	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) {
+	return 0, &fs.PathError{Op: "write", Path: "/dev/stdout", Err: syscall.EPIPE}
+}
+
+// A registry that stops sending data does not make export wait forever.
+func TestExportStall(t *testing.T) {
+	stallTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { stallTimeout = 2 * time.Minute })
+	images := registry.New(registry.Logger(log.New(io.Discard, "", 0)))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/blobs/") && r.Method == http.MethodGet {
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done() // sends the headers, then nothing
+			return
+		}
+		images.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	ref, err := name.ParseReference(strings.TrimPrefix(server.URL, "http://") + "/x:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := random.Image(1024, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.Write(ref, img); err != nil {
+		t.Fatal(err)
+	}
+	err = export(t.Context(), ref.String(), io.Discard)
+	if !errors.Is(err, errStalled) || !unreachable(err) {
+		t.Errorf("got %v", err)
+	}
+}
+
+// A private ECR registry gets a token from ECR, in the region of its host name. Others get no login.
+func TestRegistryAuth(t *testing.T) {
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Amz-Target") != "AmazonEC2ContainerRegistry_V20150921.GetAuthorizationToken" ||
+			!strings.Contains(r.Header.Get("Authorization"), "/ap-northeast-1/ecr/") {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+		fmt.Fprintf(w, `{"authorizationData":[{"authorizationToken":%q}]}`, base64.StdEncoding.EncodeToString([]byte("AWS:the-password")))
+	}))
+	t.Cleanup(api.Close)
+	t.Setenv("AWS_ENDPOINT_URL_ECR", api.URL)
+	t.Setenv("AWS_ACCESS_KEY_ID", "a")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "b")
+	t.Setenv("AWS_CONFIG_FILE", filepath.Join(t.TempDir(), "none"))
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "none"))
+	for image, want := range map[string]authn.Authenticator{
+		"123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/os:1":         &authn.Basic{Username: "AWS", Password: "the-password"},
+		"docker.io/config0/ec2-boot-image-ubuntu":                        authn.Anonymous,
+		"public.ecr.aws/x/y:1":                                           authn.Anonymous,
+		"123456789012.dkr.ecr.ap-northeast-1.amazonaws.com.example/os:1": authn.Anonymous,
+	} {
+		ref, err := name.ParseReference(image)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := registryAuth(t.Context(), ref)
+		if err != nil {
+			t.Fatalf("%s: %v", image, err)
+		}
+		if fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Errorf("%s: got %v, want %v", image, got, want)
+		}
 	}
 }

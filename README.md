@@ -18,11 +18,15 @@ Disk 0 has the label `BOOT_CTRL` and holds GRUB. While `/memory-os.true` exists 
 - `install` is missing and disk 1 has an OS: boot it with kexec.
 - `install` is missing and disk 1 has no OS: stay in the memory OS.
 
-If anything fails, the instance stays in the memory OS and the serial console says why. `install` stays in S3, so the next boot of the memory OS tries again.
+If the metadata service, S3 or the registry cannot be reached (a network error, a time out, or an answer 5xx), the script says so on the serial console and runs again every 10 seconds. After 5 minutes it reboots the instance, and the memory OS tries again. Every other failure, such as a wrong definition, missing rights or an image without a kernel, stops the script at once: the instance stays in the memory OS and the serial console says why. In both cases `install` stays in S3, so the next boot of the memory OS tries again.
 
 After `TRANSITION=reboot`, S3 is not read any more. To install again, create `/memory-os.true` on the `BOOT_CTRL` disk and reboot.
 
-Disk 1 is the NVMe disk besides disk 0 that has the label `TARGET_ROOT`, not counting instance store. If two disks have it, the install fails. If no disk has it, disk 1 is the only NVMe disk besides disk 0, and if there are more, the one with the first EBS device name (`sdb` before `sdc`). **A data disk attached without a disk 1 is taken for disk 1 and wiped.**
+Disk 1 is the NVMe disk besides disk 0 that has the label `TARGET_ROOT`, not counting instance store. If two disks have it, the install fails. If no disk has it, disk 1 is a blank disk: one with no filesystem and no partition table. If there are more blank disks, it is the one with the first EBS device name (`sdb` before `sdc`). A disk that has anything on it and not the label `TARGET_ROOT` is never wiped. If no disk qualifies, the install fails and names the disks: wipe one (`wipefs -a`) or give it the label `TARGET_ROOT`.
+
+A filesystem labelled `PERSISTENT`, on any disk, is mounted on `/data` in the installed OS: the install adds `LABEL=PERSISTENT /data <its type> defaults,nofail 0 2` to its `/etc/fstab`. The install never formats or changes it. The OS checks it at boot, so make it with features its fsck knows. For ext4 and Rocky 9: `mkfs.ext4 -L PERSISTENT -O ^orphan_file,^metadata_csum_seed`.
+
+The memory OS takes the time from the Amazon Time Sync Service at `169.254.169.123`.
 
 ## The instance
 
@@ -38,6 +42,7 @@ The instance role needs, on a bucket in the same region:
 - `s3:GetObject` on `definitions/*` and `instances/*`
 - `s3:DeleteObject` on `instances/*/install`
 - `s3:ListBucket` on the bucket. Without it S3 answers "access denied" for a missing file, and the boot stops there.
+- for an `IMAGE` in a private ECR repository: `ecr:GetAuthorizationToken` on `*`, and `ecr:BatchGetImage` and `ecr:GetDownloadUrlForLayer` on the repository.
 
 It also needs 2 GB of RAM.
 
@@ -53,29 +58,32 @@ my-bucket/
 │     └─ rc.local             (optional)
 └─ instances/
    └─ i-0abc123/
-      ├─ definition.env       (optional) DEFINITION=web, or IMAGE and TRANSITION
+      ├─ definition.env       (optional) DEFINITION=web, or IMAGE, and TRANSITION
       ├─ rc.local             (optional)
       └─ install              (empty; its presence means "install")
 ```
 
 `TRANSITION` is `kexec` or `reboot`. Missing means `kexec`.
 
-The first of these that exists gives both `IMAGE` and `TRANSITION`:
+The first of these that exists gives `IMAGE` and `TRANSITION`:
 
 1. `IMAGE` in the file of the instance
 2. the definition that `DEFINITION` in the file of the instance names. If that definition does not exist, the install fails.
-3. `definitions/<group-id tag>/definition.env`
+3. `definitions/<group-id tag>/definition.env`. If the folder does not exist, the next one counts.
 4. `definitions/default/definition.env`
+
+A `TRANSITION` in the file of the instance, alone or beside `DEFINITION`, wins over the `TRANSITION` of the definition that gives `IMAGE`.
 
 A mistake in these files is an error, never a reason to try the next file:
 
-- In the file of an instance, `TRANSITION` is only valid together with `IMAGE`. Alone or next to `DEFINITION`, the install fails.
 - A definition without `IMAGE` makes the install fail.
-- Keys other than these three are not allowed. In the file of an instance, an unknown key or a wrong `TRANSITION` stops the boot service, even when no install is pending.
+- In the file of an instance, a wrong `TRANSITION` or a line without `=` stops the boot service, even when no install is pending.
+
+A key other than `IMAGE`, `TRANSITION` and `DEFINITION` is ignored, with a warning on the serial console (and on stderr for the CLI).
 
 `rc.local`: the first one found in the folder of the instance, the folder of its `DEFINITION` or else of its group-id tag, and `definitions/default/`. It runs as root in place of `boot.sh`. It can use `ec2-install-boot self` and `ec2-install-boot export`.
 
-`IMAGE` must be public, for amd64, and bootable: `/boot` has `vmlinuz-<version>` and `initrd.img-<version>` or `initramfs-<version>.img`. A plain `ubuntu:26.04` has neither. The initrd must be able to mount root by label from an NVMe disk.
+`IMAGE` must be public, or in a private ECR repository (`<account>.dkr.ecr.<region>.amazonaws.com/...`), which the instance reads with a token it gets with its role. No other registry gets a login. The image must be for amd64, and bootable: `/boot` has `vmlinuz-<version>` and `initrd.img-<version>` or `initramfs-<version>.img`. A plain `ubuntu:26.04` has neither. The initrd must be able to mount root by label from an NVMe disk.
 
 ## The CLI
 
@@ -91,6 +99,7 @@ ec2-install-boot definition delete-rc-local web
 
 ec2-install-boot instance set i-0abc123 --definition web
 ec2-install-boot instance set i-0abc123 --image docker.io/me/my-os:2
+ec2-install-boot instance set i-0abc123 --transition reboot              # the IMAGE of the group or the default
 ec2-install-boot instance show i-0abc123 --group-id web    # the resolved values, and if an install is pending
 ec2-install-boot instance install i-0abc123
 ec2-install-boot instance cancel i-0abc123
@@ -110,6 +119,12 @@ task test    # runs the unit tests, then installs and boots in QEMU with fakes o
 ```
 
 The GitHub Action does both, and on `main` it pushes the OCI image as `latest` and `<commit>`, and `vmlinuz`, `initrd.img` and `disk.raw` alone as `disk` and `<commit>-disk`.
+
+To copy a public image into a private ECR repository, with Docker and AWS credentials in the environment:
+
+```
+task copy-to-ecr SRC=docker.io/config0/ec2-boot-image-ubuntu:latest DST=<account>.dkr.ecr.<region>.amazonaws.com/<repository>:latest
+```
 
 ## Make the AMI
 
@@ -133,5 +148,7 @@ Old AMIs and their snapshots stay until you delete them. The GitHub Action does 
 ## Not proven
 
 - Proven on one `t3.small` in ap-northeast-1 with an AMI from `task ami`, using the published Ubuntu, Rocky 10 and Rocky 9 images: the first boot, an install by kexec and by reboot, conversion between the three images, the way back through `/memory-os.true`, and an `rc.local`. Nothing else has run on a real EC2 instance.
-- Finding disk 1 by EBS device name when there are more than two disks. QEMU disks have no EBS name.
-- The kernel on disk 0 is the one from the install. A kernel update inside the OS on disk 1 does not change it.
+- Finding disk 1 by EBS device name among more than one blank disk. QEMU disks have no EBS name.
+- The blank disk rule, the `PERSISTENT` disk and the retry and reboot are proven in QEMU only, `TRANSITION` in the file of an instance by the unit tests only, and the ECR login by a unit test against a fake ECR only.
+
+License: Apache License 2.0, see [LICENSE](LICENSE).

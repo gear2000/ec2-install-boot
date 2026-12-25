@@ -9,13 +9,17 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
 	"regexp"
 	"strings"
+	"time"
 
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 )
 
 const usage = `usage: ec2-install-boot COMMAND [--bucket BUCKET]
@@ -29,8 +33,9 @@ The bucket can also come from EC2_INSTALL_BOOT_BUCKET.
   definition set-rc-local NAME FILE
   definition delete-rc-local NAME
 
-  instance set ID --definition NAME
+  instance set ID --definition NAME [--transition kexec|reboot]
   instance set ID --image IMAGE [--transition kexec|reboot]
+  instance set ID --transition kexec|reboot
   instance show ID [--group-id GROUP]     what the instance gets, and if an install is pending
   instance delete ID                      delete the whole folder
   instance set-rc-local ID FILE
@@ -45,14 +50,21 @@ On the instance, with the bucket from its tags:
   self delete KEY                         delete an S3 object
   export IMAGE                            write the filesystem of an OCI image to stdout, as tar`
 
+// exitUnreachable is the exit status when the metadata service, S3 or a registry cannot be
+// reached. The boot script then tries again.
+const exitUnreachable = 75
+
 func main() {
 	log.SetFlags(0)
 	log.SetPrefix("ec2-install-boot: ")
-	ctx, args := context.Background(), os.Args[1:]
+	args := os.Args[1:]
+	// export has its own limit, on the time without data.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
 	var err error
 	switch {
 	case len(args) == 2 && args[0] == "export":
-		err = export(ctx, args[1], os.Stdout)
+		err = export(context.Background(), args[1], os.Stdout)
 	case len(args) >= 2 && args[0] == "self":
 		err = self(ctx, args[1:], os.Stdout)
 	case len(args) >= 2:
@@ -61,12 +73,43 @@ func main() {
 		err = errors.New(usage)
 	}
 	if err != nil {
-		log.Fatal(err)
+		log.Print(err)
+		if unreachable(err) {
+			os.Exit(exitUnreachable)
+		}
+		os.Exit(1)
 	}
 }
 
-// export streams, so the image never has to fit in RAM.
-// ponytail: public images only. A private registry needs credentials on the instance.
+// unreachable says if err means that a service could not be reached, timed out or answered with
+// a server error, as opposed to a mistake in the configuration. A failed write to stdout is not
+// a network error: it means that the reader, tar, failed.
+func unreachable(err error) bool {
+	var response *smithyhttp.ResponseError
+	var registry *transport.Error
+	var dns *net.DNSError
+	var op *net.OpError
+	var timeout interface{ Timeout() bool }
+	switch {
+	case errors.As(err, &response) && response.HTTPStatusCode() != 0: // 0: the SDK got no answer
+		return response.HTTPStatusCode() >= 500
+	case errors.As(err, &registry):
+		return registry.StatusCode >= 500
+	case errors.As(err, &dns) && dns.IsNotFound:
+		return false // a registry name that does not exist is a mistake in IMAGE
+	case errors.As(err, &op), errors.Is(err, context.DeadlineExceeded), errors.Is(err, io.ErrUnexpectedEOF):
+		return true
+	}
+	return errors.As(err, &timeout) && timeout.Timeout()
+}
+
+// stallTimeout is how long export waits for data from the registry before it gives up.
+var stallTimeout = 2 * time.Minute
+
+var errStalled = fmt.Errorf("the registry sent no data for %v: %w", stallTimeout, context.DeadlineExceeded)
+
+// export streams, so the image never has to fit in RAM. A private ECR registry gets a token
+// from the instance role. Every other registry is used without a login.
 // ponytail: the library writes the newest layer first. A hard link whose target a later layer
 // changed or deleted comes out wrong or makes tar fail, and a relative link that points outside the
 // image is left out. Unpacking layer by layer from the oldest would fix the first.
@@ -75,14 +118,45 @@ func export(ctx context.Context, image string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	img, err := remote.Image(ref, remote.WithContext(ctx))
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	stalled := time.AfterFunc(stallTimeout, func() { cancel(errStalled) })
+	defer stalled.Stop()
+	err = pull(ctx, ref, out, func() { stalled.Reset(stallTimeout) })
+	if err != nil && context.Cause(ctx) == errStalled {
+		return fmt.Errorf("%s: %w", image, errStalled)
+	}
+	return err
+}
+
+// pull writes the files of the image to out, and calls alive each time data arrives.
+func pull(ctx context.Context, ref name.Reference, out io.Writer, alive func()) error {
+	auth, err := registryAuth(ctx, ref)
+	if err != nil {
+		return err
+	}
+	img, err := remote.Image(ref, remote.WithContext(ctx), remote.WithAuth(auth))
 	if err != nil {
 		return err
 	}
 	files := mutate.Extract(img)
 	defer files.Close()
-	_, err = io.Copy(out, files)
+	_, err = io.Copy(out, onRead{files, alive})
 	return err
+}
+
+// onRead calls alive after each read that returned data.
+type onRead struct {
+	io.Reader
+	alive func()
+}
+
+func (r onRead) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if n > 0 {
+		r.alive()
+	}
+	return n, err
 }
 
 func self(ctx context.Context, args []string, out io.Writer) error {
@@ -198,7 +272,7 @@ func operate(ctx context.Context, open func(context.Context, string) (store, err
 		}
 		return nil
 	case "definition set", "instance set":
-		if err := checkDefinition(ctx, s, d); err != nil {
+		if err := checkDefinition(ctx, s, d, args[0] == "instance"); err != nil {
 			return err
 		}
 		return s.put(ctx, folder+"/definition.env", []byte(d.String()))
@@ -253,23 +327,28 @@ func operate(ctx context.Context, open func(context.Context, string) (store, err
 	panic("no code for " + command)
 }
 
-// checkDefinition is the check on write: an existing DEFINITION, or an IMAGE with a valid TRANSITION.
-func checkDefinition(ctx context.Context, s store, d definition) error {
-	if d.Definition != "" {
-		if d.Image != "" || d.Transition != "" {
-			return errors.New("use --definition or --image and --transition, not both")
-		}
+// checkDefinition is the check on write. A definition needs an IMAGE. The file of an instance needs
+// an IMAGE, a DEFINITION that exists, or a TRANSITION alone, and not both IMAGE and DEFINITION.
+func checkDefinition(ctx context.Context, s store, d definition, instance bool) error {
+	switch {
+	case d.Definition != "" && d.Image != "":
+		return errors.New("use --definition or --image, not both")
+	case d.Definition != "":
 		_, key, found, err := readDefinition(ctx, s, d.Definition)
 		if err == nil && !found {
 			err = fmt.Errorf("%s does not exist", key)
 		}
-		return err
-	}
-	if d.Image == "" {
+		if err != nil {
+			return err
+		}
+	case d.Image != "":
+		if _, err := name.ParseReference(d.Image); err != nil {
+			return err
+		}
+	case !instance:
 		return errors.New("--image is empty")
-	}
-	if _, err := name.ParseReference(d.Image); err != nil {
-		return err
+	case d.Transition == "":
+		return errors.New("use --definition, --image or --transition")
 	}
 	return checkTransition(d.Transition)
 }
