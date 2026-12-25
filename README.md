@@ -109,22 +109,26 @@ task test    # runs the unit tests, then installs and boots in QEMU with fakes o
              # It also installs the published Rocky 9, Rocky 10 and Ubuntu boot images from Docker Hub, and converts between them
 ```
 
-The GitHub Action does both, and on `main` it pushes the OCI image.
+The GitHub Action does both, and on `main` it pushes the OCI image as `latest` and `<commit>`, and `vmlinuz`, `initrd.img` and `disk.raw` alone as `disk` and `<commit>-disk`.
 
-## The AMI
+## Make the AMI
+
+No local build is needed. It needs Docker, `task`, AWS credentials and a default VPC:
 
 ```
-task ami     # registers an AMI made from out/disk.raw, with Packer in Docker
+git clone https://github.com/gear2000/ec2-install-boot && cd ec2-install-boot
+export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... AWS_DEFAULT_REGION=ap-northeast-1
+task ami
 ```
 
-It needs AWS credentials and `AWS_DEFAULT_REGION` in the environment, and a default VPC. `NAME` (default `ec2-install-boot`) begins the AMI name and is the value of the tag `project`.
+`task ami` takes `disk.raw` from `docker.io/config0/ec2-install-boot:disk`, with Packer in Docker. `DISK` picks another: `DISK=docker.io/config0/ec2-install-boot:<commit>-disk` or the local build `DISK=out/disk.raw`. `NAME` (default `ec2-install-boot`) begins the AMI name and is the value of the tag `project`.
 
-Packer starts a `t3.micro` Ubuntu instance with SSH open to the public IP of this machine only. It writes `disk.raw` onto a new 2 GB volume, registers the snapshot of that volume, and deletes the instance, its key pair and its security group. The AMI is x86_64, HVM, with ENA and boot mode `legacy-bios`. Its disks are deleted when the instance terminates:
+The AMI is private, in the account and region of the credentials. Packer starts a `t3.micro` Ubuntu instance with SSH open to the public IP of this machine only. It writes `disk.raw` onto a new 2 GB volume, registers the snapshot of that volume, and deletes the instance, its key pair and its security group. The AMI is x86_64, HVM, with ENA and boot mode `legacy-bios`. Its disks are deleted when the instance terminates:
 
-- `/dev/xvda`: disk 0, 2 GB gp3, from `disk.raw`.
+- `/dev/xvda`: disk 0, 2 GB gp3, from `disk.raw`: GRUB, the memory OS with ec2-install-boot, and `/memory-os.true`.
 - `/dev/sdb`: disk 1, 8 GB gp3, empty.
 
-Old AMIs and their snapshots stay until you delete them. The GitHub Action does not make the AMI.
+Old AMIs and their snapshots stay until you delete them. The GitHub Action does not make the AMI: it has no AWS credentials.
 
 ## Not proven
 
