@@ -74,12 +74,12 @@ cli() {
   /out/ec2-install-boot "$@" >> "$dir/cli.log" 2>&1 || fail "ec2-install-boot $* ended with $?"
 }
 
-# orders <command> [flag]...: the operator gives this instance an order, and EC2 reboots it. The fake EC2 only
-# notes the reboot, and the test then starts QEMU again.
+# orders <command>: the operator gives this instance an order, and EC2 reboots it. The fake EC2 only notes the
+# reboot, and the test then starts QEMU again.
 orders() {
   rm -f "$switches/$id/rebooted"
-  cli instance "$1" "$id" --reboot "${@:2}"
-  [ -e "$switches/$id/rebooted" ] || fail "instance $1 --reboot did not ask EC2 for a reboot"
+  if [ "$1" = reboot ]; then cli instance reboot "$id"; else cli instance "$1" "$id" --reboot; fi
+  [ -e "$switches/$id/rebooted" ] || fail "instance $1 did not ask EC2 for a reboot"
 }
 
 # refuses <pattern> <argument>...: the CLI refuses a command of the operator and says why.
@@ -587,9 +587,10 @@ case $1 in
     stays "running scripts/case13.sh" "THE SCRIPT RUNS AS root" "scripts/case13.sh ended with status 3"
     same_disks "the script failed"
     echo "PASS: a stage 0 script that fails: nothing is installed, stage 0 stays, and the report has the output of the script"
+    # systemd mostly ends boot.sh before it can say that the script reboots the machine.
     script 'systemctl reboot'
     boot
-    rebooted "$stage0" "THE SCRIPT RUNS AS root" "scripts/case13.sh reboots the machine"
+    rebooted "$stage0" "THE SCRIPT RUNS AS root"
     refuse "looking up"
     same_disks "the script rebooted the machine"
     echo "PASS: a stage 0 script that reboots the machine: stage 0 writes nothing after it"

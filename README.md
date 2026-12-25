@@ -96,7 +96,7 @@ a warning. A missing `STAGE1_IMAGE` or `STAGE2_IMAGE` fails only an install.
   stage 0. Stage 1 and stage 2 never run it.
 - When it ends with 0, stage 0 goes on: it installs, or boots stage 1.
 - When it ends with anything else, or is not in the bucket, stage 0 writes nothing and stays. The report has
-  the last lines it printed.
+  the last lines it printed, so it must not print secrets.
 - It can use `ec2-install-boot self`, `lookup` and `export`, and every tool of stage 0. It can also take over: a script
   that reboots the machine is the last thing that runs.
 

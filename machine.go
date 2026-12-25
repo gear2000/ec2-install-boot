@@ -148,6 +148,8 @@ func folders(entries []entry) map[string]map[string]time.Time {
 // blind says why the instance cannot read this bucket, and what to do. Empty: EC2 shows no reason.
 func (a *account) blind(m machine) string {
 	switch {
+	case !m.live():
+		return "it is " + m.state
 	case m.instance.bucket == "":
 		return "it has no tag " + bucketTag + ": add the tag, and reboot it"
 	case m.instance.bucket != a.name:

@@ -322,6 +322,9 @@ func TestSaferCommands(t *testing.T) {
 	w.fails("instance hold i-99", "EC2 does not know it", "no effect")
 	w.Instances["i-2"].Tags["ec2-install-boot-bucket"] = "other"
 	w.fails("instance hold i-2 --reboot", "names another bucket, other", "no effect")
+	w.Instances["i-1"].State = "terminated"
+	w.fails("instance local i-1", "it is terminated: this has no effect")
+	w.refused("instance install i-1 --yes", "i-1: it is terminated")
 	w.Instances["i-1"].State = "stopped"
 	w.fails("instance local i-1 --reboot", "i-1 is stopped")
 	w.rebooted("reboots without effect")
