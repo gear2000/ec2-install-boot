@@ -328,7 +328,7 @@ where the machine is and what its next boot does.
   repair of the files in S3, `ec2-install-boot instance reboot i-0abc123` twice does it too: the first reboot only takes
   the reason away.
 - `NOW=stage 0 stays`, and the report says that the scripts are done: none of `STAGE0_SCRIPTS` called the built-in flow, or
-  that flow found no stage 1 on disk 0. Add a script that calls it, or set `install`, and reboot.
+  that flow found no stage 1 on disk 0. Add a script that calls it, or set `install` with `ec2-install-boot instance install i-0abc123 --reboot`.
 - `NOW=stage 0 runs`, with new lines at every look: a registry or S3 cannot be reached. It goes on by itself.
 - Many machines stopped in stage 0 at once: `ec2-install-boot check`. It names the file with the mistake.
 - The machine cycles between stage 1 and stage 0: `ec2-install-boot instance hold i-0abc123`. Stage 0 stays at its next pass.
@@ -439,17 +439,17 @@ ec2-install-boot instance install $(ec2-install-boot instance list --definition 
 
 What the commands promise:
 
-- Only `instance install` lets the built-in flow wipe disk 1. `clear-hold`, `clear-local` and `reboot` stop when an
-  `install` that is still there would run at the next boot, and say so. When the definition or a script does not exist, or an
-  image is not set, that flow cannot install, and they go on: it writes nothing, and `install` waits in S3 for the first
-  boot after the repair. What your own scripts do to a disk, no command can see.
+- Only `instance install` lets the built-in flow wipe disk 1. `clear-hold` and `clear-local` without `--reboot` stop when an
+  `install` that is still there would wipe disk 1 at the next boot, and say so. `reboot`, `clear-hold --reboot` and
+  `clear-local --reboot` refuse whenever `install` is set, also when a mistake in the files would keep stage 0 from
+  installing. What your own scripts do to a disk, no command can see.
 - `hold`, `local` and `clear-install` write first and look afterwards: nothing keeps you from stopping a machine.
 - Every other command that can wipe or reboot checks all instances and the right to reboot before its first write, and
   `instance install` also both images. It refuses an instance that does not read this bucket. Then it goes from one instance
   to the next. If one fails, it names those that are left.
 - `--yes` is needed to install or reboot more than one instance, to install where `hold` or `local` is set, to let an older
   `install` run, to reboot an instance that is on hold, and to replace a script.
-- `check` ends with 1 while a machine has no images, also for a new one that waits in stage 0 on purpose.
+- `check` warns when a machine has no images, and exits 0 when that is all.
 - `script delete` refuses while a list of a definition or an instance names the script.
 - `instance show` and `definition show` print both lists, the file each one comes from, and as `STAGE0_SCRIPTS_ORDER` and
   `STAGE2_SCRIPTS_ORDER` the order in which the scripts run.
@@ -464,7 +464,7 @@ What the commands promise:
 | `stage 0 runs` | It installs, or tries again. `instance show` has the last lines. |
 | `stage 0 stays` | It waits for you. `instance show` says why. |
 | `left stage 0` | It rebooted into stage 1. A plain reboot does not change this line, because it does not go through stage 0. |
-| `has not reached stage 0 yet` | `hold` or `install` is set, and stage 0 has not seen it: reboot the instance, or wait. With `local` beside `install` it stays like this, because stage 2 boots instead. |
+| `has not reached stage 0 yet` | `hold` or `install` is set, and stage 0 has not seen it: `instance install ID --reboot` (or `instance hold ID --reboot`), or wait. A plain `instance reboot` is refused while `install` is set. With `local` beside `install` it stays like this, because stage 2 boots instead. |
 | `unknown: no report` | The instance has never booted a stage 0 that writes reports, or has no right to write one. |
 
 `SSM` is `Online`, `ConnectionLost` or `not registered`. The agent runs in stage 0 and in stage 2, so `Online` alone does not

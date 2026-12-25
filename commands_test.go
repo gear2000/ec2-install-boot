@@ -320,9 +320,9 @@ func TestScript(t *testing.T) {
 	}
 	w.ok("definition show default", "STAGE2_SCRIPTS_ORDER=10-disk.sh,fix.sh\n")
 
-	// A pending install can wipe disk 1 when a script calls the built-in flow, so a reboot needs --yes as without scripts.
 	w.ok("instance install i-1", "stage 0 runs 10-disk.sh, fix.sh", "The flow wipes disk 1, installs "+w.two)
-	w.refused("instance reboot i-1", "a pending install", "would wipe disk 1")
+	w.refused("instance reboot i-1", "a pending install", "would wipe disk 1", "instance clear-install i-1")
+	w.refused("instance reboot i-1 --yes", "a pending install")
 	w.ok("instance clear-install i-1")
 
 	w.ok("definition set default --stage0-scripts=")
@@ -397,10 +397,9 @@ func TestRiskierCommands(t *testing.T) {
 	w := newWorld(t)
 	w.ok("instance install i-1", "install is set", "wipes disk 1, installs "+w.two+" with stage 1 "+w.one)
 	w.rebooted("instance install")
-	for _, c := range []string{"instance reboot i-1", "instance local i-1 --reboot"} {
-		if strings.Contains(c, "reboot i-1") {
-			w.refused(c, "a pending install, set 0s ago, would wipe disk 1", "instance clear-install i-1", c+" --yes")
-		}
+	for _, c := range []string{"instance reboot i-1", "instance clear-hold i-1 --reboot", "instance clear-local i-1 --reboot"} {
+		w.refused(c, "pending install", "instance clear-install i-1", "instance install i-1 --reboot")
+		w.refused(c+" --yes", "pending install")
 	}
 	w.ok("instance hold i-1")
 	w.refused("instance clear-hold i-1", "a pending install")
@@ -408,10 +407,13 @@ func TestRiskierCommands(t *testing.T) {
 	w.ok("instance clear-hold i-1 --yes")
 	w.ok("instance local i-1", "install is left in S3")
 	w.refused("instance clear-local i-1", "a pending install")
-	w.ok("instance reboot i-1") // local: nothing is installed
-	w.rebooted("instance reboot", "i-1")
-	w.ok("instance clear-local i-1 --reboot --yes", "i-1: rebooted")
-	w.rebooted("instance clear-local --reboot --yes", "i-1")
+	w.ok("instance local i-1 --reboot", "i-1: rebooted") // local beside install: the reboot does not wipe
+	w.rebooted("instance local --reboot", "i-1")
+	w.refused("instance reboot i-1", "install is set in S3")
+	w.refused("instance reboot i-1 --yes", "install is set in S3")
+	w.ok("instance clear-local i-1 --yes")
+	w.refused("instance clear-local i-1 --reboot", "pending install")
+	w.refused("instance clear-local i-1 --reboot --yes", "pending install")
 	w.ok("instance install i-1 --reboot", "i-1: rebooted")
 	w.rebooted("instance install --reboot", "i-1")
 	w.ok("instance clear-install i-1")
@@ -470,6 +472,12 @@ func TestRiskierCommands(t *testing.T) {
 	w.refused("instance install i-1 --yes", `STAGE2_SCRIPTS is "a.sh b.sh": "a.sh b.sh" is not the name of a script`)
 	w.write("instances/i-1/definition.env", "STAGE1_IMAGE="+w.one+"\n")
 	w.ok("instance install i-1", "warning: STAGE1_IMAGE comes from instances/i-1/definition.env and STAGE2_IMAGE from "+defaultFile)
+
+	w.ok("instance install i-1 --reboot", "rebooted")
+	w.refused("instance reboot i-1 --yes", "pending install")
+	w.write("instances/i-1/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_SCRIPTS=gone.sh\n")
+	w.refused("instance reboot i-1", "stage 0 cannot install yet", "scripts/gone.sh does not exist", "instance clear-install i-1")
+	w.refused("instance clear-hold i-1 --reboot", "install is set")
 }
 
 // A failure in the middle of a fleet: what is done is done, and the rest is named and as it was.
@@ -694,6 +702,25 @@ func TestCheck(t *testing.T) {
 	if w.json("check", &r); r.Instances != nil {
 		t.Errorf("INSTANCES is %v, want null", r.Instances)
 	}
+
+	w.Fail = nil
+	w.write(defaultFile, "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
+	w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\nTRANSITION=kexec\n")
+	w.write("instances/i-1/definition.env", "")
+
+	// Missing images fail only an install, so check warns and exits 0.
+	delete(w.Instances, "i-2")
+	w.write(defaultFile, "")
+	w.write("definitions/web/definition.env", "")
+	w.ok("check", "WARNING instance i-1", "no STAGE1_IMAGE and no STAGE2_IMAGE", "no errors in")
+	w.Instances["i-4"] = fakeaws.New("web")
+	w.ok("check", "WARNING instance i-4", "no STAGE1_IMAGE and no STAGE2_IMAGE", "no errors in")
+
+	// One image without the other, and a missing script, are errors with exit 1, as on main.
+	w.write("instances/i-1/definition.env", "STAGE2_IMAGE="+w.two+"\n")
+	w.refused("check", "ERROR instance i-1", "no STAGE1_IMAGE")
+	w.write("instances/i-1/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\nSTAGE2_SCRIPTS=gone.sh\n")
+	w.refused("check", "ERROR instance i-1", "scripts/gone.sh does not exist")
 }
 
 // What NOW and NEXT say, from the files and the report.
