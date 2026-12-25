@@ -8,8 +8,7 @@ Description=Read S3 and act on it: install, boot the next stage, or stay
 # them multi-user.target would not wait for this, so Before= says it.
 IgnoreOnIsolate=yes
 DefaultDependencies=no
-Wants=network-online.target
-After=sysinit.target basic.target network-online.target
+After=sysinit.target basic.target network.target
 Before=multi-user.target shutdown.target
 Conflicts=shutdown.target
 

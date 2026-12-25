@@ -3,12 +3,14 @@ FROM golang:1.27 AS fake
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
+COPY test/fakeaws/ test/fakeaws/
 COPY test/fake/ test/fake/
-RUN CGO_ENABLED=0 go build -o /fake ./test/fake
+RUN --mount=type=cache,target=/root/.cache/go-build CGO_ENABLED=0 go build -o /fake ./test/fake
 
 FROM ubuntu:26.04
 RUN apt-get update \
- && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 e2fsprogs fdisk cpio \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      qemu-system-x86 e2fsprogs fdisk cpio iproute2 ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=fake /fake /usr/local/bin/
 COPY test/probe/ /probe/

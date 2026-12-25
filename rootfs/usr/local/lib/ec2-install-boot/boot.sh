@@ -4,6 +4,7 @@
 # main, which reads S3 and acts, and give_up, which runs when the metadata service or S3 cannot
 # be reached for 5 minutes.
 #   usage: boot.sh                    main, run again while it ends with 75
+#          boot.sh --built-in         stage 0 only, for a script of STAGE0_SCRIPTS: the same without the scripts
 #          boot.sh --hand-over WHY    stage 1 only: make stage 0 run at the next boot, and reboot
 set -euo pipefail
 shopt -s inherit_errexit
@@ -72,10 +73,17 @@ fi
 # The loop then runs the script again from the start, and after 5 minutes of that it gives up.
 # Each run is a new process, so that errexit holds in it.
 if [ "${1:-}" != --once ]; then
+  # Go on as soon as there is a default route and a name server. network-online.target is of no use: with
+  # systemd-networkd it also waits for IPv6, one to two seconds more, and with NetworkManager it can come
+  # before the network card, and the first try then fails.
+  for _ in $(seq 100); do
+    grep -qs ^nameserver /etc/resolv.conf && grep -q $'^[^\t]*\t00000000\t' /proc/net/route && break
+    sleep 0.1
+  done
   limit=${EC2_INSTALL_BOOT_RETRY_SECONDS:-300} since=
   while :; do
     rc=0
-    "$0" --once || rc=$?
+    "$0" --once "$@" || rc=$?
     [ "$rc" = 75 ] || exit "$rc"
     since=${since:-$SECONDS}
     if [ $((SECONDS - since)) -ge "$limit" ]; then
@@ -87,4 +95,4 @@ if [ "${1:-}" != --once ]; then
     sleep 10
   done
 fi
-main
+main "${2:-}"

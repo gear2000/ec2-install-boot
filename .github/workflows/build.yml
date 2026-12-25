@@ -9,6 +9,12 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request ends its older run. On main a run that has started always finishes, and the
+# next one waits for it: the tags that move (latest, disk, cli) then end on the newest commit.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -22,15 +28,10 @@ jobs:
         run: task build
 
       # 4 machines of 2 GB at a time: the runner has 4 CPUs and 16 GB.
-      - name: Run the unit tests, and install and boot in QEMU
+      - name: Run the unit tests, try the CLI image, and install and boot in QEMU
         env:
           JOBS: 4
         run: task test
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ec2-install-boot-linux-amd64
-          path: out/ec2-install-boot
 
       - uses: actions/upload-artifact@v4
         with:
@@ -40,7 +41,7 @@ jobs:
             out/initrd.img
             out/disk.raw
 
-      - name: Push the OCI image
+      - name: Push the OCI images
         if: github.ref == 'refs/heads/main'
         env:
           TAG: ${{ github.sha }}
@@ -48,3 +49,12 @@ jobs:
         run: |
           echo "$DOCKERHUB_TOKEN" | docker login -u config0 --password-stdin
           task push
+
+      # The local image goes first, so that this is the one that operators get from Docker Hub.
+      - name: Try the published CLI
+        if: github.ref == 'refs/heads/main'
+        env:
+          CLI: docker.io/config0/ec2-install-boot:${{ github.sha }}-cli
+        run: |
+          docker image rm "$CLI"
+          task cli-try CLI="$CLI"

@@ -1,20 +1,25 @@
 #!/bin/bash
-# Boots disk.raw in QEMU next to a fake metadata service, S3 and registry, through the three stages.
+# Boots disk.raw in QEMU next to a fake of AWS and a registry, through the three stages. The operator uses
+# only the CLI, /out/ec2-install-boot, and only mistakes are made by hand. Before a boot the test asks
+# "instance show" what the machine will do, and compares that with what it does.
 # QEMU runs with -no-reboot, so each boot of a stage is one run: a reboot ends it.
 #   usage: test/boot.sh          the cases in CASES (default all), JOBS at a time (default 2, each takes 2 GB of RAM)
 #          test/boot.sh <case>   one case, with the fakes already running
-# CASES picks cases by number: "2" runs 2a, 2b and 2c. Case k in the list below is the instance
-# i-k, which talks to port 9000+k.
+# CASES picks cases by number: "2" runs 2a, 2b and 2c, and "2a" only that. The k-th case in the list below is the instance
+# i-k, which talks to port 9000+k. The longest cases come first.
 # The pairs: stage 1 from the fake registry, built by "task qemu" from the boot images ROCKY and
 # UBUNTU (commit tags on Docker Hub), and stage 2 those same images, pulled by the instance itself.
 # The pair "local" is stage 1 of Ubuntu and the test image nokernel, both from the fake registry.
 set -euo pipefail
-s3=/tmp/s3
-all='1-fresh 2a-rocky10 2b-ubuntu 2c-rocky9 3-reboot 4-hold 5-reinstall 6-local 7-corrupt 8-no-stage1-image
-  9-killed-write 10-kexec 11-memory 12-free 13-rc-local 14-no-init 15-which-disk 16-data-disks 17-unreachable'
+s3=/tmp/s3 switches=/tmp/switches
+all='17-unreachable 11-memory 1-fresh 2a-rocky10 2b-ubuntu 2c-rocky9 3-reboot 4-hold 5-reinstall 6-local 7-corrupt
+  8-missing-image 9-killed-write 10-kexec 12-free 13-scripts 14-no-init 15-which-disk 16-data-disks 18-broken-definition
+  19-scripts-install 20-no-data'
 
 if [ $# = 0 ]; then
-  mkdir -p $s3/definitions $s3/instances/i-{1..30}
+  mkdir -p $s3/definitions $switches/i-{1..30}
+  # The CLI looks up the images under the address at which the machines reach the fakes.
+  ip address add 10.0.2.2/32 dev lo
   # memwatch.img: a second initramfs for stage 0 in case 11. It reports MemAvailable every second.
   mkdir -p /tmp/memwatch/etc/systemd/system/sysinit.target.wants
   cat > /tmp/memwatch/etc/systemd/system/memwatch.service <<'EOF'
@@ -28,14 +33,15 @@ EOF
   ln -s ../memwatch.service /tmp/memwatch/etc/systemd/system/sysinit.target.wants/
   (cd /tmp/memwatch && find . | cpio -o -H newc --quiet) > /tmp/memwatch.img
 
-  fake $s3 /out/images > /tmp/fake.out 2> /tmp/fake.log &
+  fake $s3 /out/images $switches > /tmp/fake.out 2> /tmp/fake.log &
   until grep -q ready /tmp/fake.out; do
     kill -0 $! || { cat /tmp/fake.log; exit 1; }
     sleep 0.2
   done
-  for c in $all; do
-    if [ -z "${CASES:-}" ] || [[ " $CASES " = *" ${c%%[a-z-]*} "* ]]; then echo "$c"; fi
-  done | xargs -P "${JOBS:-2}" -n 1 "$0"
+  picked=$(for n in ${CASES:-}; do
+    tr -s ' ' '\n' <<< "$all" | grep -E "^$n[a-z]?-" || { echo "there is no case $n" >&2; exit 1; }
+  done)
+  xargs -P "${JOBS:-2}" -n 1 "$0" <<< "${picked:-$all}"
   exit
 fi
 
@@ -49,16 +55,60 @@ dir=$(mktemp -d)
 log=$dir/serial.log
 part="$dir/disk0?offset=1048576"
 qemu=
+export AWS_ACCESS_KEY_ID=AKIDOPERATOR AWS_SECRET_ACCESS_KEY=secret AWS_REGION=eu-west-1
+export AWS_ENDPOINT_URL=http://127.0.0.1:$((9000 + n)) EC2_INSTALL_BOOT_BUCKET=my-bucket
 
 name=$1
 fail() {
   [ -s "$log" ] || echo "the machine printed nothing on the serial console"
   cat "$log"
+  echo "The commands of the operator:"
+  cat "$dir/cli.log" || true
   echo "FAIL: $name: $*" >&2
   exit 1
 }
 # The disks of a case take up to a few GB, so they go when the case ends. fail prints the log first.
 trap '[ -z "$qemu" ] || kill "$qemu" 2>/dev/null || true; rm -rf "$dir"' EXIT
+
+# cli <argument>...: a command of the operator.
+cli() {
+  echo "\$ ec2-install-boot $*" >> "$dir/cli.log"
+  /out/ec2-install-boot "$@" >> "$dir/cli.log" 2>&1 || fail "ec2-install-boot $* ended with $?"
+}
+
+# orders <command>: the operator gives this instance an order, and EC2 reboots it. The fake EC2 only notes the
+# reboot, and the test then starts QEMU again.
+orders() {
+  rm -f "$switches/$id/rebooted"
+  if [ "$1" = reboot ]; then cli instance reboot "$id"; else cli instance "$1" "$id" --reboot; fi
+  [ -e "$switches/$id/rebooted" ] || fail "instance $1 did not ask EC2 for a reboot"
+}
+
+# refuses <pattern> <argument>...: the CLI refuses a command of the operator and says why.
+refuses() {
+  local said
+  ! said=$(/out/ec2-install-boot "${@:2}" 2>&1) || fail "ec2-install-boot ${*:2} was not refused"
+  grep -q -- "$1" <<< "$said" || fail "ec2-install-boot ${*:2} does not say '$1': $said"
+}
+
+show() { /out/ec2-install-boot instance show "$id" 2>> "$dir/cli.log"; }
+
+# predicts <word>: "instance show" says that the next boot does this.
+predicts() {
+  local shown
+  shown=$(show)
+  grep -qx "NEXT=$1" <<< "$shown" || fail "instance show does not predict $1: $shown"
+}
+
+# reports <now> [pattern]...: "instance show" says that the machine is there, and the report of stage 0 says why.
+reports() {
+  local shown p
+  shown=$(show)
+  grep -qx "NOW=$1" <<< "$shown" || fail "instance show does not say '$1': $shown"
+  for p in "${@:2}"; do
+    sed -n '/^REPORT=/,$p' <<< "$shown" | grep -q -- "$p" || fail "the report has no '$p': $shown"
+  done
+}
 
 # bootindex: without it the BIOS boots the disk that answers first, and that is sometimes disk 1.
 boot() {  # boot [qemu option]...: start the instance. It keeps its disks from boot to boot.
@@ -174,9 +224,9 @@ stage1='Command line: BOOT_IMAGE=/stage1-vmlinuz'
 switched='switching root to stage 2 on disk 1'
 multi_user='Reached target .*Multi-User System'
 unreachable='cannot reach the metadata service, S3 or the registry: trying again in 10 seconds'
-registry=10.0.2.2:$((9000 + n))  # its own port, so that SLOW slows only this instance
+registry=10.0.2.2:$((9000 + n))  # its own port, so that SLOW and LIMIT are for this instance only
 
-# pair <name> [transition]: the definition of this instance asks for that pair of stage 1 and stage 2.
+# pair <name> [transition]: give this instance that pair of stage 1 and stage 2.
 pair() {
   case $1 in
     rocky10) stage1_image=$registry/stage1-rocky10 stage2_image=$ROCKY-10 os='Rocky Linux 10' ;;
@@ -184,28 +234,50 @@ pair() {
     ubuntu) stage1_image=$registry/stage1-ubuntu stage2_image=$UBUNTU os=Ubuntu ;;
     local) stage1_image=$registry/stage1-ubuntu stage2_image=$registry/nokernel os=Ubuntu ;;
   esac
-  printf 'STAGE1_IMAGE=%s\nSTAGE2_IMAGE=%s\n' "$stage1_image" "$stage2_image" > "$s3/instances/$id/definition.env"
-  [ -z "${2:-}" ] || echo "TRANSITION=$2" >> "$s3/instances/$id/definition.env"
+  cli instance set "$id" --stage1-image "$stage1_image" --stage2-image "$stage2_image" "--transition=${2:-}"
 }
 
-# install_in_stage0 [qemu option]...: boot with install in S3 and the flag set. Stage 0 installs both
-# stages, deletes install, removes the flag and reboots.
+# stage2 <image>: give this instance another stage 2.
+stage2() {
+  stage2_image=$1
+  cli instance set "$id" --stage2-image "$1"
+}
+
+# install_in_stage0 [qemu option]...: install on a machine whose next boot is stage 0, because the flag is set.
 install_in_stage0() {
-  touch "$s3/instances/$id/install"
+  orders install
+  predicts install
   boot "$@"
-  rebooted "$stage0" "writing the stage 1 files of $stage1_image to disk 0" "wrote the stage 1 files of $stage1_image" \
+  installs
+}
+
+# reinstall: install on a machine that runs stage 2. Stage 1 hands over to stage 0.
+reinstall() {
+  orders install
+  predicts install
+  hands_over "install is in S3"
+  boot
+  installs
+}
+
+# installs: stage 0 installs both stages, deletes install, removes the flag and reboots.
+installs() {
+  rebooted "$stage0" "looking up $stage1_image and $stage2_image" \
+    "writing the stage 1 files of $stage1_image to disk 0" "wrote the stage 1 files of $stage1_image" \
     "installing $stage2_image on /dev/nvme" "installed $stage2_image" "deleted install in S3" \
     "both stages are installed: rebooting into stage 1"
   [ ! -e "$s3/instances/$id/install" ] || fail "install is still in S3"
   ! on_disk0 stage0.true || fail "stage0.true is still on disk 0"
   on_disk0 stage1-vmlinuz && on_disk0 stage1-initrd.img || fail "disk 0 has no stage 1"
   ! on_disk0 stage1.new || fail "disk 0 still has stage1.new"
+  reports "left stage 0" "installed $stage2_image" "both stages are installed: rebooting into stage 1"
 }
 
 # to_stage2 <why> [pattern]...: boot stage 1, which boots stage 2 by switch root, up to the probe.
 to_stage2() {
   local why=$1
   shift
+  predicts stage2
   inject_probe
   boot
   expect "$stage1" "$why: booting stage 2, $stage2_image, by switchroot" "$@" "$switched" "Welcome to .*$os" "$multi_user" "PROBE done"
@@ -219,6 +291,27 @@ hands_over() {
   rebooted "$stage1" "$1" "handing over to stage 0: rebooting"
   on_disk0 stage0.true || fail "no stage0.true on disk 0"
   [ -z "$(flag)" ] || fail "stage0.true is not empty: $(flag)"
+}
+
+# holds: boot stage 0, which stays because of hold and touches no disk.
+holds() {
+  predicts hold
+  boot
+  expect "$stage0" "hold is in S3: staying in stage 0. No disk is touched" "Reached target multi-user.target"
+  refuse "installing"
+  reports "stage 0 stays" "hold is in S3: staying in stage 0"
+}
+
+# stays <pattern>...: stage 0, which has just been booted, fails with these lines. They are in its report too.
+stays() {
+  expect "$stage0" "$@" "FAILED, staying in stage 0" "Reached target multi-user.target"
+  reports "stage 0 stays" "$@" "FAILED, staying in stage 0"
+}
+
+# keep_disks: remember both disks. same_disks <why>: they are still byte-identical.
+keep_disks() { sum0=$(sha256sum < "$dir/disk0") sum1=$(sha256sum < "$dir/disk1"); }
+same_disks() {
+  [ "$(sha256sum < "$dir/disk0")" = "$sum0" ] && [ "$(sha256sum < "$dir/disk1")" = "$sum1" ] || fail "a disk changed: $1"
 }
 
 # The product image stays as it is. Only the test's copy of the GRUB file points at the fakes.
@@ -250,6 +343,14 @@ data_disk() {
   mkfs.ext4 -q -O ^orphan_file,^metadata_csum_seed -d "$dir/data" "$@" "$file"
 }
 
+# script <name> <command>: put a script into S3 that says that it runs, and then runs the command. All cases
+# share the bucket, so the names have the number of the instance in them.
+script() {
+  printf '#!/bin/sh\necho "SCRIPT %s runs as $(id -un)"\n%s\n' "$1" "$2" > "$dir/script"
+  cli script set "$1" "$dir/script" --yes
+}
+built_in='exec /usr/local/lib/ec2-install-boot/boot.sh --built-in'
+
 # pair_case <pair>: install the pair on a new machine, boot it, and check that stage 2 runs on the
 # kernel of stage 1, which is its own: no modules had to be copied.
 pair_case() {
@@ -261,19 +362,25 @@ pair_case() {
 }
 
 memwatch() {  # memwatch <from> <to>: the lowest MemAvailable in kB between two lines of the log
+  # Other output can cut into a line of the console, so only a whole "MEMWATCH MemAvailable: <number> kB" counts.
   clean | awk -v from="$1" -v to="$2" 'index($0, from) {on = 1}
-    on && /MEMWATCH MemAvailable:/ {v = $(NF - 1) + 0; if (min == "" || v < min) min = v}
+    on && match($0, /MEMWATCH MemAvailable: +[0-9]+ kB/) {v = substr($0, RSTART + 22, RLENGTH - 25) + 0; if (min == "" || v < min) min = v}
     on && index($0, to) {exit} END {print min}'
 }
 
 case $1 in
   1-fresh)
+    predicts stage2
     boot
     # QEMU cannot reach 169.254.169.123, so timesyncd says it timed out.
     wait_log 'systemd-timesyncd.* 169\.254\.169\.123:123'
     expect "$stage0" "nothing is pending in S3, and disk 0 has no stage 1: staying in stage 0" "Reached target multi-user.target"
+    in_order "Reached target network-online.target" "Started amazon-ssm-agent.service" ||
+      fail "the SSM agent started before the network was there"
     on_disk0 stage0.true || fail "the flag is gone"
-    echo "PASS: a new disk 0 and nothing in S3: stage 0 stays in memory and says so, and asks 169.254.169.123 for the time"
+    reports "stage 0 stays" "disk 0 has no stage 1: staying in stage 0"
+    grep -qx "STAGE0_COMMIT=$(/out/ec2-install-boot version)" <<< "$(show)" || fail "the report has another commit than the CLI: $(show)"
+    echo "PASS: a new disk 0 and nothing in S3: stage 0 stays in memory, says so on the console and in its report, and asks 169.254.169.123 for the time"
     ;;
   2a-rocky10) pair_case rocky10 ;;
   2b-ubuntu) pair_case ubuntu ;;
@@ -292,6 +399,7 @@ case $1 in
     [ "$(probe data)" = "PERSISTENT the data" ] || fail "/data is '$(probe data)'"
     [[ "$(probe fstab)" = *"LABEL=PERSISTENT /data ext4 defaults,nofail 0 2;"* ]] || fail "fstab: $(probe fstab)"
     echo "PASS: a stage 2 without modules of its own gets those of stage 1, and mounts the PERSISTENT filesystem on /data"
+    orders reboot
     boot "${disk2[@]}"
     expect "$stage1" "nothing is pending in S3: booting stage 2" "$switched" "PROBE done"
     refuse "$stage0"
@@ -304,19 +412,21 @@ case $1 in
     pair local
     install_in_stage0
     to_stage2 "nothing is pending in S3"
-    touch "$s3/instances/$id/hold"
+    orders hold
+    reports "has not reached stage 0 yet"
+    predicts hold
     sum1=$(sha256sum < "$dir/disk1")
     hands_over "hold is in S3"
-    boot
-    expect "$stage0" "hold is in S3: staying in stage 0. No disk is touched" "Reached target multi-user.target"
-    refuse "installing"
+    holds
     [ "$(sha256sum < "$dir/disk1")" = "$sum1" ] || fail "disk 1 changed with hold"
     on_disk0 stage0.true || fail "the flag is gone"
     echo "PASS: hold on an installed machine: stage 1 sets the flag, stage 0 holds, disk 1 stays byte-identical"
-    rm "$s3/instances/$id/hold"
+    orders clear-hold
+    predicts stage2
     boot
     rebooted "$stage0" "nothing is pending in S3: rebooting into stage 1"
     ! on_disk0 stage0.true || fail "the flag is still there"
+    reports "left stage 0" "nothing is pending in S3: rebooting into stage 1"
     to_stage2 "nothing is pending in S3"
     echo "PASS: hold removed: stage 0 removes the flag, stage 1 boots stage 2 again"
     ;;
@@ -325,26 +435,26 @@ case $1 in
     install_in_stage0
     to_stage2 "nothing is pending in S3"
     pair ubuntu
-    touch "$s3/instances/$id/install"
-    hands_over "install is in S3"
-    install_in_stage0
+    reinstall
     to_stage2 "nothing is pending in S3"
     echo "PASS: install on a machine with Rocky Linux 10: stage 1 sets the flag, stage 0 installs both stages, it ends in Ubuntu"
     ;;
   6-local)
     pair local
     install_in_stage0
-    touch "$s3/instances/$id/"{local,install}
+    cli instance local "$id"
+    refuses "local is set, so nothing will be installed until" instance install "$id"
+    cli instance install "$id" --yes
     to_stage2 "local is in S3, install is left there"
     [ -e "$s3/instances/$id/install" ] || fail "install was deleted"
     echo "PASS: local beside install: stage 1 boots stage 2, install stays in S3"
-    touch "$s3/instances/$id/hold"
+    orders hold
     hands_over "hold is in S3"
-    boot
-    expect "$stage0" "hold is in S3: staying in stage 0" "Reached target multi-user.target"
+    holds
     echo "PASS: hold beside local and install: stage 1 hands over, stage 0 holds"
     # local beats install in stage 0 too: stage 0 does not wipe disk 1, and boots stage 1.
-    rm "$s3/instances/$id/hold"
+    orders clear-hold
+    predicts stage2
     boot
     rebooted "$stage0" "local is in S3, install is left there and ignored: rebooting into stage 1"
     refuse "installing"
@@ -363,30 +473,40 @@ case $1 in
     boot
     expect "$stage0" "stage 1 could not boot stage 2: the OS on disk 1 has no init" "staying in stage 0" "Reached target multi-user.target"
     on_disk0 stage0.true && [ -z "$(flag)" ] || fail "the flag is not empty, or gone"
+    reports "stage 0 stays" "stage 1 could not boot stage 2: the OS on disk 1 has no init"
     echo "PASS: a stage 2 without /usr: stage 1 hands over with the reason, and the machine ends in stage 0, which says why"
     install_in_stage0
     to_stage2 "nothing is pending in S3"
     echo "PASS: install repairs it"
     ;;
-  8-no-stage1-image)
-    printf 'STAGE2_IMAGE=%s/nokernel\n' $registry > "$s3/instances/$id/definition.env"
+  8-missing-image)
+    # The CLI refuses both mistakes, so install is a file made by hand.
+    cli instance set "$id" --stage2-image "$registry/nokernel"
+    refuses "no STAGE1_IMAGE in instances/$id/definition.env" instance install "$id"
     touch "$s3/instances/$id/install"
-    sum0=$(sha256sum < "$dir/disk0") sum1=$(sha256sum < "$dir/disk1")
+    keep_disks
+    predicts stage0-fails
     boot
-    expect "$stage0" "install is in S3, but there is no STAGE1_IMAGE in instances/$id/definition.env. Nothing was written" \
-      "FAILED, staying in stage 0" "Reached target multi-user.target"
-    [ "$(sha256sum < "$dir/disk0")" = "$sum0" ] && [ "$(sha256sum < "$dir/disk1")" = "$sum1" ] || fail "a disk changed"
+    stays "install is in S3, but there is no STAGE1_IMAGE in instances/$id/definition.env. Nothing was written"
+    same_disks "install without STAGE1_IMAGE"
     [ -e "$s3/instances/$id/install" ] || fail "install was deleted"
-    echo "PASS: install without STAGE1_IMAGE: nothing is written, the error is on the console, it stays in stage 0"
+    echo "PASS: install without STAGE1_IMAGE: nothing is written, the reason is on the console and in the report, it stays in stage 0"
+    cli instance set "$id" --stage1-image "$registry/stage1-ubuntu" --stage2-image "$registry/gone"
+    refuses "the registry does not give the image $registry/gone" instance install "$id"
+    boot
+    stays "looking up $registry/stage1-ubuntu and $registry/gone" "the registry does not give the image $registry/gone" "nothing was written"
+    same_disks "install of an image that does not exist"
+    [ -e "$s3/instances/$id/install" ] || fail "install was deleted"
+    echo "PASS: install of a stage 2 image that does not exist: both disks stay byte-identical, the reason is in the report"
     ;;
   9-killed-write)
     pair local
     install_in_stage0
     pair rocky10
-    touch "$s3/instances/$id/install"
+    orders install
     hands_over "install is in S3"
     # The registry sends slowly, and the instance is killed in the middle of the stage 1 write.
-    touch "$s3/instances/$id/SLOW"
+    touch "$switches/$id/SLOW"
     boot
     wait_log "writing the stage 1 files of $stage1_image to disk 0"
     sleep 15
@@ -394,7 +514,7 @@ case $1 in
     wait "$qemu" 2>/dev/null || true
     qemu=
     refuse "wrote the stage 1 files"
-    rm "$s3/instances/$id/SLOW"
+    rm "$switches/$id/SLOW"
     boot
     wait_log "$stage0"
     echo "PASS: after the kill in the middle of the stage 1 write, disk 0 still boots stage 0"
@@ -406,9 +526,9 @@ case $1 in
   10-kexec)
     # Stage 1 of Rocky Linux 10 and stage 2 Ubuntu: the kernels differ, so the transition is kexec.
     pair rocky10 kexec
-    stage2_image=$UBUNTU os=Ubuntu
-    sed -i "s|^STAGE2_IMAGE=.*|STAGE2_IMAGE=$stage2_image|" "$s3/instances/$id/definition.env"
+    stage2 "$UBUNTU"
     install_in_stage0
+    predicts stage2
     inject_probe
     boot
     expect "$stage1" "booting stage 2, $stage2_image, by kexec" "kexec_core: Starting new kernel" \
@@ -424,8 +544,7 @@ case $1 in
     rm "$dir/disk1"
     truncate -s 8G "$dir/disk1"
     pair local
-    stage2_image=$registry/big
-    sed -i "s|^STAGE2_IMAGE=.*|STAGE2_IMAGE=$stage2_image|" "$s3/instances/$id/definition.env"
+    stage2 "$registry/big"
     install_in_stage0
     total=$(clean | grep -ao 'Memory: [0-9]*K/[0-9]*K available' | head -n 1)
     echo "MEMORY: $total. Lowest MemAvailable before the stage 1 write:" \
@@ -436,7 +555,7 @@ case $1 in
     # A disk 1 of 2 GB is too small.
     rm "$dir/disk1"
     truncate -s 2G "$dir/disk1"
-    touch "$s3/instances/$id/install"
+    orders install
     hands_over "install is in S3"
     boot
     # Thousands of tar errors delay the journal's copy of the lines of boot.sh on the console, so
@@ -445,63 +564,155 @@ case $1 in
     expect "$stage0" "installing $stage2_image" "disk 1 (/dev/nvme[0-9]n1) is too small for $stage2_image" \
       "FAILED, staying in stage 0"
     [ -e "$s3/instances/$id/install" ] || fail "install was deleted"
+    reports "stage 0 stays" "disk 1 (/dev/nvme[0-9]n1) is too small for $stage2_image"
     echo "PASS: an image larger than disk 1 fails and says that disk 1 is too small"
     ;;
   12-free)
     pair local
-    install_in_stage0
+    # At first the registry answers as Docker Hub does when the pull limit is used up.
+    touch "$switches/$id/LIMIT"
+    orders install
+    boot
+    wait_log "status code 429"
+    wait_log "$unreachable"
+    refuse "writing the stage 1 files"
+    rm "$switches/$id/LIMIT"
+    installs
+    refuse "FAILED"
+    echo "PASS: a pull limit that is used up: stage 0 writes nothing, tries again, and installs when the registry answers"
     to_stage2 "nothing is pending in S3"
     read -r _ total _ used _ free _ available _ <<< "$(probe free)"
     [ "$available" -gt $((total * 80 / 100)) ] || fail "only $available of $total MB are available: $(probe free)"
     echo "PASS: free -m in stage 2 after the switch root, on 2048 MB of RAM: $(probe free). Stage 1 is gone from RAM"
     ;;
-  13-rc-local)
-    printf '#!/bin/sh\necho "RC.LOCAL FROM S3 RAN AS $(id -un)"\n' > "$s3/instances/$id/rc.local"
+  13-scripts)
+    # Nothing in this case may write to a disk. install is pending all the time.
+    first=10-first-$n.sh install=50-install-$n.sh last=90-last-$n.sh two=20-stage2-$n.sh
+    script "$first" true
+    script "$install" "$built_in"
+    script "$last" true
+    script "$two" true
     pair local
-    touch "$s3/instances/$id/install"
+    cli instance set "$id" --stage0-scripts "$last,$install,$first" --stage2-scripts "$two"
+    orders install
+    keep_disks
+    orders hold
+    holds
+    refuse SCRIPT
+    same_disks "hold with STAGE0_SCRIPTS"
+    cli instance clear-hold "$id" --yes
+    echo "PASS: hold wins over STAGE0_SCRIPTS: no script runs, and both disks stay byte-identical"
+    # The CLI refuses to delete a script that is named, so it is gone by hand.
+    rm "$s3/scripts/$two"
+    predicts scripts
     boot
-    expect "$stage0" "RC.LOCAL FROM S3 RAN AS root" "Finished ec2-install-boot.service" "Reached target multi-user.target"
-    refuse "running the baked script"
-    [ -e "$s3/instances/$id/install" ] || fail "install was deleted"
-    echo "PASS: an rc.local in S3 runs in stage 0 in place of the baked script"
+    stays "SCRIPT $first runs as root" "running scripts/$install" "looking up" "scripts/$two does not exist" "nothing was written" \
+      "scripts/$install ended with status 1"
+    refuse "SCRIPT $last"
+    same_disks "one of STAGE2_SCRIPTS is missing"
+    echo "PASS: one of STAGE2_SCRIPTS is missing: the install stops before the first write. The script that called it has failed, the one after it does not run, and the report names it"
+    rm "$s3/scripts/$last"
+    predicts stage0-fails
+    boot
+    stays "scripts/$last does not exist"
+    refuse SCRIPT
+    same_disks "one of STAGE0_SCRIPTS is missing"
+    echo "PASS: one of STAGE0_SCRIPTS is missing: stage 0 stays before the first script runs, and both disks stay byte-identical"
+    # systemd mostly ends boot.sh before it can look if the script rebooted the machine.
+    script "$first" "systemctl reboot"
+    cli instance set "$id" --stage0-scripts "$first,$install"
+    boot
+    rebooted "$stage0" "SCRIPT $first runs as root"
+    refuse "SCRIPT $install"
+    same_disks "a script rebooted the machine"
+    echo "PASS: a stage 0 script that reboots the machine: no script runs after it, and nothing is written"
+    script "$first" true
+    cli instance set "$id" --stage0-scripts "$first"
+    boot
+    expect "$stage0" "SCRIPT $first runs as root" "the scripts are done: staying in stage 0" "Reached target multi-user.target"
+    refuse "looking up"
+    same_disks "no script called the built-in flow"
+    reports "stage 0 stays" "SCRIPT $first runs as root" "the scripts are done: staying in stage 0"
+    echo "PASS: no script calls the built-in flow: nothing is installed, stage 0 stays, and the report says that the scripts are done"
+    ;;
+  19-scripts-install)
+    # The lists are not in the order in which the scripts run.
+    first=10-first-$n.sh install=50-install-$n.sh last=90-last-$n.sh one=10-stage2-$n.sh two=20-stage2-$n.sh
+    script "$install" "$built_in"
+    for s in "$first" "$last" "$one" "$two"; do script "$s" true; done
+    pair local
+    cli instance set "$id" --stage0-scripts "$last,$install,$first" --stage2-scripts "$two,$one"
+    orders install
+    predicts scripts
+    boot
+    installs
+    in_order "SCRIPT $first runs as root" "SCRIPT $install runs as root" "looking up" "installed $stage2_image" "SCRIPT $last runs as root" \
+      "both stages are installed: rebooting into stage 1" || fail "the log has no '$missing' after the patterns before it"
+    [ "$(clean | grep -ac 'SCRIPT .* runs as')" = 3 ] || fail "each of the three scripts must run once"
+    echo "PASS: STAGE0_SCRIPTS run once, as root, sorted by name. One calls the built-in flow, which installs, and the reboot comes after the last one"
+    # The image nokernel has an older file in this directory.
+    files=$(debugfs -R 'ls -l /etc/ec2-install-boot/stage2.d' "$dir/disk1" 2> /dev/null | awk '$2 ~ /^100/ {print $2, $4, $NF}' | sort)
+    [ "$files" = "100755 0 $one"$'\n'"100755 0 $two" ] || fail "stage2.d on disk 1 has: $files"
+    for s in "$one" "$two"; do
+      cmp "$s3/scripts/$s" <(debugfs -R "cat /etc/ec2-install-boot/stage2.d/$s" "$dir/disk1" 2> /dev/null) || fail "$s on disk 1 is another file"
+    done
+    echo "PASS: an install puts the two STAGE2_SCRIPTS on disk 1 with mode 0755, and nothing else is in their directory"
+    to_stage2 "nothing is pending in S3"
+    refuse SCRIPT
+    echo "PASS: stage 1 runs no script and boots the stage 2 that a script installed"
+    ;;
+  20-no-data)
+    # Disk 1 has an older system. The registry has both images, and at first it sends no data of stage 2.
+    data_disk "$dir/disk1" -L TARGET_ROOT
+    sum1=$(sha256sum < "$dir/disk1")
+    pair local
+    touch "$switches/$id/NO-DATA"
+    orders install
+    boot
+    wait_log "wrote the stage 1 files of $stage1_image"
+    wait_log "installing $stage2_image on /dev/nvme"
+    wait_log "$unreachable"
+    [ "$(sha256sum < "$dir/disk1")" = "$sum1" ] || fail "disk 1 was written before the first bytes of its image came"
+    rm "$switches/$id/NO-DATA"
+    installs
+    in_order "installing" "$unreachable" "installing" "installed $stage2_image" || fail "the log has no '$missing' after the patterns before it"
+    echo "PASS: a registry that has the stage 2 image and sends no data: disk 1 stays byte-identical, stage 0 tries again, and installs when the data comes"
     ;;
   14-no-init)
     pair local
-    stage2_image=$registry/empty
-    sed -i "s|^STAGE2_IMAGE=.*|STAGE2_IMAGE=$stage2_image|" "$s3/instances/$id/definition.env"
-    touch "$s3/instances/$id/install"
+    stage2 "$registry/empty"
+    orders install
     boot
-    expect "$stage0" "$stage2_image has no init: /sbin/init is missing on disk 1" "FAILED, staying in stage 0" "Reached target multi-user.target"
+    stays "$stage2_image has no init: /sbin/init is missing on disk 1"
     [ -e "$s3/instances/$id/install" ] && on_disk0 stage0.true || fail "install or the flag is gone"
     echo "PASS: a stage 2 without an init: the install fails before the flag goes, install stays in S3"
     pair local kexec
     boot
-    expect "$stage0" "nokernel cannot be booted by kexec: /boot has no vmlinuz" "FAILED, staying in stage 0"
+    stays "nokernel cannot be booted by kexec: /boot has no vmlinuz"
     [ -e "$s3/instances/$id/install" ] && on_disk0 stage0.true || fail "install or the flag is gone"
     echo "PASS: TRANSITION=kexec and a stage 2 without a kernel: the install fails, install stays in S3"
     ;;
   15-which-disk)
     pair local
-    touch "$s3/instances/$id/install"
+    orders install
     truncate -s 1G "$dir/disk2"
+    keep_disks
     boot -drive "file=$dir/disk2,if=none,id=d2,format=raw" -device nvme,drive=d2,serial=disk2
-    expect "cannot tell which disk is disk 1" "FAILED, staying in stage 0"
-    refuse "installing"
-    echo "PASS: two blank disks without EBS device names: it refuses to choose one to wipe"
+    stays "cannot tell which disk is disk 1"
+    same_disks "there are two blank disks"
+    echo "PASS: two blank disks without EBS device names: it refuses to choose one to wipe, and writes nothing"
     ;;
   16-data-disks)
     pair local
-    touch "$s3/instances/$id/install"
+    orders install
     # refused <what>: disk 1 has <what> and no label TARGET_ROOT. The install must leave it as it is.
     refused() {
-      local sum
-      sum=$(sha256sum < "$dir/disk1")
+      keep_disks
       boot
-      expect "no disk to install on: /dev/nvme[0-9]n1 has data and not the label TARGET_ROOT" "FAILED, staying in stage 0"
-      refuse "installing"
-      [ "$(sha256sum < "$dir/disk1")" = "$sum" ] || fail "disk 1 with $1 changed"
+      stays "no disk to install on: /dev/nvme[0-9]n1 has data and not the label TARGET_ROOT"
+      same_disks "disk 1 has $1"
       [ -e "$s3/instances/$id/install" ] || fail "install was deleted"
-      echo "PASS: a disk 1 with $1 and without the label TARGET_ROOT is refused, and stays byte-identical"
+      echo "PASS: a disk 1 with $1 and without the label TARGET_ROOT is refused, and both disks stay byte-identical"
     }
     data_disk "$dir/disk1"
     refused "a filesystem"
@@ -513,16 +724,18 @@ case $1 in
   17-unreachable)
     pair local
     # S3 answers 503: stage 0 says so, tries again, and installs when S3 answers again.
-    touch "$s3/instances/$id/"{S3-IS-DOWN,install}
+    touch "$switches/$id/S3-IS-DOWN"
+    orders install
     boot
     wait_log "$unreachable"
-    rm "$s3/instances/$id/S3-IS-DOWN"
-    rebooted "$stage0" "StatusCode: 503" "$unreachable" "installed $stage2_image" "rebooting into stage 1"
+    rm "$switches/$id/S3-IS-DOWN"
+    installs
+    in_order "$stage0" "StatusCode: 503" "$unreachable" "looking up" || fail "the log has no '$missing'"
     refuse "FAILED"
     echo "PASS: S3 answers 503 in stage 0: it says so, tries again, and installs when S3 answers"
     # S3 answers 503 in stage 1 for longer than the limit: it hands over to stage 0. Stage 0 finds S3
     # answering, and boots stage 1 again.
-    touch "$s3/instances/$id/S3-IS-DOWN"
+    touch "$switches/$id/S3-IS-DOWN"
     boot
     rebooted "$stage1" "StatusCode: 503" "$unreachable" "not reachable for 20 seconds" "handing over to stage 0: rebooting"
     [ -z "$(flag)" ] || fail "the flag has a reason: $(flag)"
@@ -531,20 +744,51 @@ case $1 in
     boot
     rebooted "$stage0" "StatusCode: 503" "$unreachable" "not reachable for 20 seconds" "rebooting. /stage0.true stays"
     on_disk0 stage0.true || fail "the flag is gone"
-    rm "$s3/instances/$id/S3-IS-DOWN"
+    rm "$switches/$id/S3-IS-DOWN"
     boot
     rebooted "$stage0" "nothing is pending in S3: rebooting into stage 1"
     refuse "FAILED"
     echo "PASS: S3 answers 503 in stage 0 for longer than the limit: it reboots into stage 0, and boots stage 1 once S3 answers"
-    # The registry cannot be reached during an install: the same. Nothing listens on port 9.
-    printf 'STAGE1_IMAGE=10.0.2.2:9/nothing\nSTAGE2_IMAGE=10.0.2.2:9/nothing\n' > "$s3/instances/$id/definition.env"
-    touch "$s3/instances/$id/install"
+    # The registry cannot be reached during an install: the same. Nothing listens on port 9. The CLI cannot
+    # tell if the images are there, so it does not refuse.
+    cli instance set "$id" --stage1-image 10.0.2.2:9/nothing --stage2-image 10.0.2.2:9/nothing
+    orders install
     hands_over "install is in S3"
     boot
-    rebooted "$stage0" "writing the stage 1 files of 10.0.2.2:9/nothing" "connection refused" "$unreachable" \
-      "writing the stage 1 files of 10.0.2.2:9/nothing" "not reachable for 20 seconds" "rebooting. /stage0.true stays"
+    rebooted "$stage0" "looking up 10.0.2.2:9/nothing" "connection refused" "$unreachable" \
+      "looking up 10.0.2.2:9/nothing" "not reachable for 20 seconds" "rebooting. /stage0.true stays"
     refuse "FAILED"
+    refuse "writing the stage 1 files"
     [ -e "$s3/instances/$id/install" ] && on_disk0 stage0.true || fail "install or the flag is gone"
-    echo "PASS: the registry cannot be reached during an install: stage 0 tries again, then reboots into stage 0; install stays in S3"
+    reports "stage 0 runs" "connection refused"
+    echo "PASS: the registry cannot be reached during an install: stage 0 writes nothing, tries again, then reboots into stage 0; install stays in S3"
+    ;;
+  18-broken-definition)
+    pair local
+    install_in_stage0
+    # A line without "=", as after an edit by hand. The definition is one of this case, because all cases
+    # share the bucket. A broken default does the same to every machine.
+    cli definition create case18 --transition switchroot
+    cli instance set "$id" --definition case18
+    echo "TRANSITION switchroot" > "$s3/definitions/case18/definition.env"
+    broken="definitions/case18/definition.env line 1 is not KEY=value"
+    refuses "$broken" instance install "$id"
+    predicts stage0-fails
+    boot
+    rebooted "$stage1" "$broken" "handing over to stage 0 because the stage 1 script failed"
+    boot
+    stays "$broken"
+    echo "PASS: a mistake in a definition: the machine ends in stage 0, and the report names the file and the line"
+    echo "TRANSITION=switchroot" > "$s3/definitions/case18/definition.env"
+    # Stage 1 has left a reason in the flag, so stage 0 stays once more and says so.
+    orders reboot
+    boot
+    expect "$stage0" "stage 1 could not boot stage 2: the stage 1 script failed" "A reboot tries stage 1 again" "Reached target multi-user.target"
+    orders reboot
+    predicts stage2
+    boot
+    rebooted "$stage0" "nothing is pending in S3: rebooting into stage 1"
+    to_stage2 "nothing is pending in S3"
+    echo "PASS: the definition is repaired: after two reboots the machine is back in stage 2"
     ;;
 esac
