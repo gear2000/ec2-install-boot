@@ -5,7 +5,7 @@
 # QEMU runs with -no-reboot, so each boot of a stage is one run: a reboot ends it.
 #   usage: test/boot.sh          the cases in CASES (default all), JOBS at a time (default 2, each takes 2 GB of RAM)
 #          test/boot.sh <case>   one case, with the fakes already running
-# CASES picks cases by number: "2" runs 2a, 2b and 2c. The k-th case in the list below is the instance
+# CASES picks cases by number: "2" runs 2a, 2b and 2c, and "2a" only that. The k-th case in the list below is the instance
 # i-k, which talks to port 9000+k. The longest cases come first.
 # The pairs: stage 1 from the fake registry, built by "task qemu" from the boot images ROCKY and
 # UBUNTU (commit tags on Docker Hub), and stage 2 those same images, pulled by the instance itself.
@@ -37,9 +37,10 @@ EOF
     kill -0 $! || { cat /tmp/fake.log; exit 1; }
     sleep 0.2
   done
-  for c in $all; do
-    if [ -z "${CASES:-}" ] || [[ " $CASES " = *" ${c%%[a-z-]*} "* ]]; then echo "$c"; fi
-  done | xargs -P "${JOBS:-2}" -n 1 "$0"
+  picked=$(for n in ${CASES:-}; do
+    tr -s ' ' '\n' <<< "$all" | grep -E "^$n[a-z]?-" || { echo "there is no case $n" >&2; exit 1; }
+  done)
+  xargs -P "${JOBS:-2}" -n 1 "$0" <<< "${picked:-$all}"
   exit
 fi
 

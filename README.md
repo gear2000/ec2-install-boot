@@ -467,9 +467,10 @@ through the CLI of that day and `--reboot`:
 
 Not proven:
 - What came after that day ran in QEMU and against the fake of AWS only, never on EC2: the report, `STAGE0_SCRIPT`,
-  the lookup of both images before an install, and the commands `check`, `script`, `instance list` and
-  `instance reboot`. Before a fleet uses them, run `instance list`, `instance show`, `instance hold --reboot`, `instance clear-hold --reboot`
-  and `instance install --reboot` once on EC2.
+  the lookup of both images before an install, the shorter wait for the network in stage 0 and stage 1, the memory OS
+  without the drivers it never uses, and the commands `check`, `script`, `instance list` and `instance reboot`. Before a fleet uses
+  them, run `instance list`, `instance show`, `instance hold --reboot`, `instance clear-hold --reboot` and
+  `instance install --reboot` once on EC2.
 - Instance types other than `t3.small`, and regions other than ap-northeast-1.
 - `TRANSITION=kexec` on EC2. It ran in QEMU only.
 - A switch root that PID 1 accepts and then fails is not handed over. A switch root that `switch-root.sh` or
