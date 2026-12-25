@@ -218,6 +218,7 @@ Every reboot goes through stage 1 or stage 0, and both read S3 first. So:
   SSM into stage 0. `ec2-install-boot instance clear-hold i-0abc123 --reboot` boots stage 2 again.
 - The machine sits in stage 0 and the serial console says that stage 1 could not boot stage 2: install again,
   as above.
+- The machine cycles between stage 1 and stage 0: `ec2-install-boot instance hold i-0abc123`. Stage 0 stays at its next pass.
 - Stage 1 itself does not boot (the serial console stops in GRUB or the kernel): rebuild the machine from the AMI.
 
 ## The CLI
@@ -278,6 +279,8 @@ To copy a public image into a private ECR repository, with Docker and AWS creden
 
 ```
 task copy-to-ecr SRC=docker.io/config0/ec2-boot-image-ubuntu:latest DST=<account>.dkr.ecr.<region>.amazonaws.com/<repository>:latest
+task big-to-ecr SRC=... DST=...   # the same with 3 GB of random data added, to test an image larger than the RAM
+task cli -- instance show i-0abc123 --group-id web   # runs out/ec2-install-boot
 ```
 
 ## Make the AMI

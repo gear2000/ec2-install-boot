@@ -34,9 +34,11 @@ rm -rf "/lib/modules/$version/vmlinuz" "/lib/modules/$version/System.map" /boot/
 # Only the modules stage 1 needs, and those they need: the disks (nvme, ext4) and the network on
 # EC2 (ena) and in QEMU (virtio). The OS on disk 1 has its own modules.
 # ponytail: a stage 2 without modules for this kernel gets a copy of only these.
-modprobe -S "$version" --show-depends -a nvme ext4 ena virtio_net virtio_pci | awk '$1 == "insmod" {print $2}' > /tmp/keep
+# The output goes to a file first, so that set -e stops the build when modprobe fails.
+modprobe -S "$version" --show-depends -a nvme ext4 ena virtio_net virtio_pci > /tmp/depends
+awk '$1 == "insmod" {print $2}' /tmp/depends > /tmp/keep
 find "/lib/modules/$version" -name '*.ko*' | grep -vxF -f /tmp/keep | xargs rm -f
-rm /tmp/keep
+rm /tmp/depends /tmp/keep
 depmod "$version"
 
 # The kernel runs /init from the initramfs. ec2-install-boot.service runs boot.sh.

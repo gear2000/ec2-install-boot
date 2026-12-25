@@ -164,6 +164,9 @@ func operate(ctx context.Context, open func(context.Context, string) (account, e
 		if err != nil {
 			return err
 		}
+		if group == "" {
+			fmt.Fprintln(out, "GROUP_ID=(not given: definitions/<group-id tag>/ was not read)")
+		}
 		fmt.Fprint(out, r)
 		return nil
 	case "definition delete", "instance delete":

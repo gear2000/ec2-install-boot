@@ -53,6 +53,7 @@ func TestCommands(t *testing.T) {
 			"\nRC_LOCAL=" + rc + "\nPROBLEM=" + problem + "\nNEXT_BOOT=" + next + "\nNEXT_BOOT_IN_STAGE0=" + nextStage0 + "\n"
 	}
 	const web, own = "definitions/web/definition.env", "instances/i-1/definition.env"
+	const noGroup = "GROUP_ID=(not given: definitions/<group-id tag>/ was not read)\n"
 	const elseStage0 = "boot stage 1, which then does what NEXT_BOOT says. Stage 0 stays if disk 0 has no stage 1, " +
 		"and once after stage 1 could not boot stage 2"
 	for _, step := range []struct{ line, want string }{
@@ -64,16 +65,16 @@ func TestCommands(t *testing.T) {
 		{"definition show web", "STAGE1_IMAGE=a/b:1-stage1\nSTAGE2_IMAGE=a/b:1\nTRANSITION=switchroot\nRC_LOCAL=definitions/web/rc.local\n"},
 		{"definition delete-rc-local web", ""},
 		{"instance set i-1 --definition web --transition kexec", ""},
-		{"instance show i-1", show("no", "no", "no", "a/b:1-stage1", web, "a/b:1", web, "kexec", own, "", "",
+		{"instance show i-1", noGroup + show("no", "no", "no", "a/b:1-stage1", web, "a/b:1", web, "kexec", own, "", "",
 			"stage 1 boots stage 2 by kexec", elseStage0)},
 		{"instance set i-1 --transition= --stage2-image c/d:3", ""}, // an empty value removes the key
 		{"instance install i-1", ""},
-		{"instance show i-1", show("no", "no", "yes", "a/b:1-stage1", web, "c/d:3", own, "switchroot", web, "", "",
+		{"instance show i-1", noGroup + show("no", "no", "yes", "a/b:1-stage1", web, "c/d:3", own, "switchroot", web, "", "",
 			"stage 1 hands over to stage 0, which installs a/b:1-stage1 as stage 1 and c/d:3 on disk 1, then boots stage 1, which boots stage 2 by switchroot",
 			"installs a/b:1-stage1 as stage 1 and c/d:3 on disk 1, then boots stage 1, which boots stage 2 by switchroot")},
 		{"instance local i-1 --reboot", ""},
 		{"instance hold i-1", ""},
-		{"instance show i-1", show("yes", "yes", "yes", "", "", "", "", "", "", "", "",
+		{"instance show i-1", noGroup + show("yes", "yes", "yes", "", "", "", "", "", "", "", "",
 			"stage 1 hands over to stage 0, which stays in memory and touches no disk (hold)", "stay in memory and touch no disk (hold)")},
 		{"instance clear-hold i-1 --reboot", ""},
 		{"instance clear-local i-1", ""},
@@ -81,7 +82,7 @@ func TestCommands(t *testing.T) {
 		{"instance delete i-1", ""},
 		{"instance show i-1 --group-id web --bucket c", show("no", "no", "no", "a/b:1-stage1", web, "a/b:1", web, "switchroot", web, "", "",
 			"stage 1 boots stage 2 by switchroot", elseStage0)},
-		{"instance show i-1", show("no", "no", "no", "", "", "a/b:2", "definitions/default/definition.env", "switchroot", "(the default)", "",
+		{"instance show i-1", noGroup + show("no", "no", "no", "", "", "a/b:2", "definitions/default/definition.env", "switchroot", "(the default)", "",
 			"no STAGE1_IMAGE in instances/i-1/definition.env, definitions/default/definition.env", "stage 1 boots stage 2 by switchroot", elseStage0)},
 		{"definition delete web", ""},
 		{"definition list", "default\n"},
