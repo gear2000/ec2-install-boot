@@ -195,8 +195,9 @@ func TestWrongCommandLines(t *testing.T) {
 		"definition create a/b --stage1-image x": `"a/b" is not a valid definition name`,
 		"definition set default --transition boot":      "it must be switchroot or kexec",
 		"definition set default --stage2-image UPPER/x": "--stage2-image",
-		"definition set default --stage0-script fix.sh": "scripts/fix.sh does not exist",
-		"definition set default --stage0-script ../x":   "is not a valid name",
+		"definition set default --stage0-script fix.sh": "flag provided but not defined",
+		"definition set default --stage0-scripts a.sh":  "--stage0-scripts: scripts/a.sh does not exist",
+		"instance set i-1 --stage2-scripts a.sh":        "--stage2-scripts: scripts/a.sh does not exist",
 		"instance set i-1 --definition db":              "definitions/db/definition.env does not exist",
 		"self report done":                              "the report is runs, stays or left",
 	} {
@@ -262,6 +263,24 @@ func TestDefinition(t *testing.T) {
 	}
 }
 
+func TestScriptsOf(t *testing.T) {
+	for list, want := range map[string][]string{
+		"":                       nil,
+		"50-install.sh":          {"50-install.sh"},
+		"50-b.sh,10-a.sh,9-c.sh": {"10-a.sh", "50-b.sh", "9-c.sh"}, // bytes, not numbers
+		"10-a,10-B,10_c,10-a":    {"10-B", "10-a", "10_c"},         // "B" comes before "a", and each script runs once
+	} {
+		if got, err := scriptsOf(list); err != nil || !slices.Equal(got, want) {
+			t.Errorf("%q gives %q, %v, want %q", list, got, err, want)
+		}
+	}
+	for _, bad := range []string{" ", ",", "a.sh,", ",a.sh", "a.sh,,b.sh", "a.sh, b.sh", "a.sh b.sh", "a.sh;b.sh", "../a.sh", "x/a.sh", ".a.sh", "-a.sh", "*", "ä.sh"} {
+		if got, err := scriptsOf(bad); err == nil {
+			t.Errorf("%q gives %q, want an error", bad, got)
+		}
+	}
+}
+
 func TestScript(t *testing.T) {
 	w := newWorld(t)
 	local := func(content string) string {
@@ -274,20 +293,46 @@ func TestScript(t *testing.T) {
 	const v1, v2 = "#!/bin/sh\necho 1\n", "#!/bin/sh\necho 2\n"
 	w.refused("script set fix.sh "+local(" \n"), "is empty")
 	w.refused("script set fix.sh "+local("#!/bin/sh\r\necho\r\n"), "Windows line ends")
-	w.ok("script set fix.sh "+local(v1), "written to scripts/fix.sh. It is named by: no file")
+	w.ok("script set fix.sh "+local(v1), "written to scripts/fix.sh. It is named by: no file", "Stage 2 gets it only at the next install")
 	w.ok("script set fix.sh "+local(v1), "has this content already")
-	w.ok("definition set default --stage0-script fix.sh", "the next boot of stage 0")
-	w.refused("script set fix.sh "+local(v2), "has other content, and is named by: "+defaultFile, "--yes")
+	w.write("scripts/10-disk.sh", v1)
+	w.ok("definition set default --stage0-scripts fix.sh,10-disk.sh", "the next boot of stage 0")
+	w.refused("definition set default --stage0-scripts fix.sh,", `--stage0-scripts: "" is not the name of a script`)
+	w.refused("definition set default --stage0-scripts fix.sh,gone.sh", "scripts/gone.sh does not exist")
+	w.refused("script set fix.sh "+local(v2), "has other content, and is named by: "+defaultFile+" (STAGE0_SCRIPTS)", "--yes")
 	w.ok("script set fix.sh " + local(v2) + " --yes")
 	if got := w.ok("script show fix.sh"); got != v2 {
 		t.Errorf("script show is %q", got)
 	}
-	w.ok("script list", "fix.sh\n")
+	w.ok("script list", "10-disk.sh\nfix.sh\n")
 	w.refused("script show other.sh", "does not exist")
-	w.refused("script delete fix.sh", "is named by "+defaultFile)
-	w.ok("instance show i-1", "STAGE0_SCRIPT=fix.sh\nSTAGE0_SCRIPT_FROM="+defaultFile, "stage 0 runs scripts/fix.sh, then boots stage 1")
-	w.write("instances/i-1/definition.env", "what\n")
-	w.ok("definition set default --stage0-script=")
+	w.refused("script delete fix.sh", "is named by "+defaultFile+" (STAGE0_SCRIPTS)")
+
+	// An instance's list takes the place of the definition's list.
+	const own = "instances/i-1/definition.env"
+	w.ok("definition set default --stage2-scripts fix.sh,10-disk.sh", "the next install")
+	w.ok("instance set i-1 --stage2-scripts 10-disk.sh", "stage 0 runs 10-disk.sh, fix.sh, and stays when none of them calls the built-in flow. The flow boots stage 1")
+	show := w.ok("instance show i-1",
+		"STAGE0_SCRIPTS=fix.sh,10-disk.sh\nSTAGE0_SCRIPTS_FROM="+defaultFile+"\nSTAGE0_SCRIPTS_ORDER=10-disk.sh,fix.sh\n",
+		"STAGE2_SCRIPTS=10-disk.sh\nSTAGE2_SCRIPTS_FROM="+own+"\nSTAGE2_SCRIPTS_ORDER=10-disk.sh\n", "NEXT=scripts\n")
+	if strings.Contains(show, "PROBLEM=scripts") {
+		t.Errorf("there is no problem:\n%s", show)
+	}
+	w.ok("definition show default", "STAGE2_SCRIPTS_ORDER=10-disk.sh,fix.sh\n")
+
+	// A pending install can wipe disk 1 when a script calls the built-in flow, so a reboot needs --yes as without scripts.
+	w.ok("instance install i-1", "stage 0 runs 10-disk.sh, fix.sh", "The flow wipes disk 1, installs "+w.two)
+	w.refused("instance reboot i-1", "a pending install", "would wipe disk 1")
+	w.ok("instance clear-install i-1")
+
+	w.ok("definition set default --stage0-scripts=")
+	w.refused("script delete fix.sh", "is named by "+defaultFile+" (STAGE2_SCRIPTS)")
+	w.ok("definition set default --stage2-scripts=")
+	w.refused("script delete 10-disk.sh", "is named by "+own+" (STAGE2_SCRIPTS)")
+	// Also a list with a mistake names the script, and a file with a mistake may name any.
+	w.write(own, "STAGE2_SCRIPTS=10-disk.sh; fix.sh\n")
+	w.refused("script delete fix.sh", "is named by "+own+" (STAGE2_SCRIPTS)")
+	w.write(own, "what\n")
 	w.refused("script delete fix.sh", "cannot be read, and may name fix.sh")
 	w.ok("instance forget i-1")
 	w.ok("script delete fix.sh", "deleted")
@@ -403,8 +448,12 @@ func TestRiskierCommands(t *testing.T) {
 	w.write(defaultFile, "STAGE2_IMAGE="+w.two+"\n")
 	w.write("instances/i-1/definition.env", "")
 	w.refused("instance install i-1 --yes", "no STAGE1_IMAGE in instances/i-1/definition.env, "+defaultFile)
-	w.write("instances/i-1/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE0_SCRIPT=gone.sh\n")
-	w.refused("instance install i-1 --yes", "scripts/gone.sh does not exist")
+	for _, list := range []string{"STAGE0_SCRIPTS=gone.sh", "STAGE2_SCRIPTS=gone.sh"} {
+		w.write("instances/i-1/definition.env", "STAGE1_IMAGE="+w.one+"\n"+list+"\n")
+		w.refused("instance install i-1 --yes", "instances/i-1/definition.env has "+list+", but scripts/gone.sh does not exist")
+	}
+	w.write("instances/i-1/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_SCRIPTS=a.sh b.sh\n")
+	w.refused("instance install i-1 --yes", `STAGE2_SCRIPTS is "a.sh b.sh": "a.sh b.sh" is not the name of a script`)
 	w.write("instances/i-1/definition.env", "STAGE1_IMAGE="+w.one+"\n")
 	w.ok("instance install i-1", "warning: STAGE1_IMAGE comes from instances/i-1/definition.env and STAGE2_IMAGE from "+defaultFile)
 }
@@ -513,8 +562,8 @@ func TestInstanceListAndShow(t *testing.T) {
 
 	r := w.show("i-1")
 	names := []string{"INSTANCE_ID", "NAME", "EC2_STATE", "GROUP_ID", "NOW", "NOW_SINCE", "SSM", "SSM_LAST_PING", "HOLD", "HOLD_SINCE",
-		"LOCAL", "LOCAL_SINCE", "INSTALL", "INSTALL_SINCE", "DEFINITION", "STAGE0_SCRIPT", "STAGE0_SCRIPT_FROM", "STAGE1_IMAGE", "STAGE1_IMAGE_FROM",
-		"STAGE2_IMAGE", "STAGE2_IMAGE_FROM", "TRANSITION", "TRANSITION_FROM", "PROBLEM", "WARNING", "NEXT", "NEXT_BOOT", "STAGE0_COMMIT", "REPORT"}
+		"LOCAL", "LOCAL_SINCE", "INSTALL", "INSTALL_SINCE", "DEFINITION", "STAGE0_SCRIPTS", "STAGE0_SCRIPTS_FROM", "STAGE0_SCRIPTS_ORDER",
+		"STAGE2_SCRIPTS", "STAGE2_SCRIPTS_FROM", "STAGE2_SCRIPTS_ORDER", "STAGE1_IMAGE", "STAGE1_IMAGE_FROM", "STAGE2_IMAGE", "STAGE2_IMAGE_FROM", "TRANSITION", "TRANSITION_FROM", "PROBLEM", "WARNING", "NEXT", "NEXT_BOOT", "STAGE0_COMMIT", "REPORT"}
 	if slices.Sort(names); !slices.Equal(slices.Sorted(maps.Keys(r)), names) {
 		t.Errorf("instance show has the fields %v", slices.Sorted(maps.Keys(r)))
 	}
@@ -585,7 +634,7 @@ func TestCheck(t *testing.T) {
 	w.write("definitions/web/definiton.env", "")
 	w.write("scripts/fix.sh", "")
 	w.write("instances/i-99/hold", "")
-	w.write("instances/i-1/definition.env", "STAGE0_SCRIPT=gone.sh\n")
+	w.write("instances/i-1/definition.env", "STAGE0_SCRIPTS=fix.sh,gone.sh\nSTAGE2_SCRIPTS=fix.sh fix.sh\n")
 	w.aged("instances/i-1/install", "", time.Hour)
 	w.Instances["i-2"] = fakeaws.New("web")
 	w.Instances["i-2"].NoMetaTags = true
@@ -594,10 +643,15 @@ func TestCheck(t *testing.T) {
 		`WARNING definitions/web/definition.env: line 2: the unknown key "COLOR" is ignored`,
 		"WARNING definitions/web/definiton.env: nothing reads an object with this name",
 		"WARNING instance i-99: it is gone, and its folder is still there",
-		"ERROR instance i-1: instances/i-1/definition.env has STAGE0_SCRIPT=gone.sh, but scripts/gone.sh does not exist",
+		"ERROR instance i-1: instances/i-1/definition.env has STAGE0_SCRIPTS=fix.sh,gone.sh, but scripts/gone.sh does not exist",
+		`ERROR instance i-1: instances/i-1/definition.env: STAGE2_SCRIPTS is "fix.sh fix.sh": "fix.sh fix.sh" is not the name of a script`,
 		"WARNING instance i-1: install was set 60m ago and is still there",
 		"ERROR instance i-2: tags are not allowed in its metadata",
-		"3 errors in the bucket my-bucket")
+		"4 errors in the bucket my-bucket")
+	var shown map[string]any
+	if w.json("instance show i-1", &shown); shown["STAGE0_SCRIPTS_ORDER"] != "fix.sh,gone.sh" || shown["STAGE2_SCRIPTS"] != "fix.sh fix.sh" || shown["STAGE2_SCRIPTS_ORDER"] != nil {
+		t.Errorf("a list with a mistake has no order: %v", shown)
+	}
 
 	// One line without "=" in the default stops every machine that boots without hold. It is easy to find.
 	w.write(defaultFile, "STAGE1_IMAGE\n")
@@ -626,6 +680,9 @@ func TestCheck(t *testing.T) {
 func TestNowAndNext(t *testing.T) {
 	start := time.Now()
 	good := map[string]setting{"STAGE1_IMAGE": {"one", "x"}, "STAGE2_IMAGE": {"two", "x"}, "TRANSITION": {"switchroot", "x"}}
+	scripts := maps.Clone(good)
+	scripts["STAGE0_SCRIPTS"] = setting{"b,a", "x"}
+	none := []string{"none"}
 	for _, tt := range []struct {
 		files, word string // the files in the order they were written, the report among them
 		answer      answer
@@ -640,12 +697,18 @@ func TestNowAndNext(t *testing.T) {
 		{"report install", stays, answer{found: good}, nowStays, nextInstall},
 		{"install local", "", answer{found: good}, nowUnknown, nextStage2},
 		{"install hold local", "", answer{broken: "b"}, nowUnknown, nextHold},
-		{"install", "", answer{found: good, noImages: "none"}, nowUnknown, nextFails},
-		{"install", "", answer{found: good, noScript: "none"}, nowUnknown, nextFails},
+		{"install", "", answer{found: good, noInstall: none}, nowUnknown, nextFails},
+		{"install", "", answer{found: good, noStage0: none}, nowUnknown, nextFails},
 		{"local", "", answer{broken: "b"}, nowUnknown, nextFails},
-		{"", "", answer{found: good, noImages: "none"}, nowUnknown, nextStage2},
-		{"report", stays, answer{found: good, noScript: "none"}, nowStays, nextFails},
-		{"report", left, answer{found: good, noScript: "none"}, nowLeft, nextStage2}, // only stage 0 runs it
+		{"", "", answer{found: good, noInstall: none}, nowUnknown, nextStage2},
+		{"report", stays, answer{found: good, noStage0: none}, nowStays, nextFails},
+		{"report", left, answer{found: good, noStage0: none}, nowLeft, nextStage2}, // only stage 0 looks at the scripts
+		{"report", left, answer{found: scripts}, nowLeft, nextStage2},
+		{"report", stays, answer{found: scripts}, nowStays, nextScripts},
+		{"report install", left, answer{found: scripts}, nowNotYet, nextScripts},
+		{"report install", left, answer{found: scripts, noInstall: none}, nowNotYet, nextScripts}, // the first ones run
+		{"report install", left, answer{found: scripts, noStage0: none}, nowNotYet, nextFails},
+		{"install hold", "", answer{found: scripts}, nowUnknown, nextHold},
 	} {
 		m := machine{files: map[string]time.Time{}, answer: tt.answer, report: report{word: tt.word}}
 		for n, name := range strings.Fields(tt.files) {
@@ -676,6 +739,17 @@ func TestOnTheInstance(t *testing.T) {
 	w.write("instances/i-1/install", "")
 	w.write("scripts/fix.sh", "#!/bin/sh\n")
 	w.ok("self show", "INSTANCE_ID=i-1\nHOLD=no\nLOCAL=no\nINSTALL=yes\n", "STAGE2_IMAGE="+w.two)
+	// Stage 0 gets the scripts in the order in which they run. A mistake in a list keeps it from starting, except with hold.
+	w.write("instances/i-1/definition.env", "STAGE0_SCRIPTS=50-b.sh,10-a.sh\nSTAGE2_SCRIPTS=2.sh,1.sh\n")
+	w.ok("self show", "\nSTAGE0_SCRIPTS=10-a.sh,50-b.sh\nSTAGE2_SCRIPTS=1.sh,2.sh\n")
+	for _, list := range []string{"STAGE0_SCRIPTS", "STAGE2_SCRIPTS"} {
+		w.write("instances/i-1/definition.env", list+"=1.sh,,2.sh\n")
+		w.refused("self show", "instances/i-1/definition.env: "+list+` is "1.sh,,2.sh": "" is not the name of a script`)
+	}
+	w.write("instances/i-1/hold", "")
+	w.ok("self show", "HOLD=yes\n")
+	w.ok("self get instances/i-1/hold")
+	w.write("instances/i-1/definition.env", "")
 	if got := w.ok("self get scripts/fix.sh"); got != "#!/bin/sh\n" {
 		t.Errorf("self get is %q", got)
 	}

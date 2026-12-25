@@ -8,7 +8,8 @@
 //	S3-IS-DOWN  S3 answers the machine with 503
 //	SLOW        the registry sends about 1 MB a second
 //	LIMIT       the registry answers 429, as Docker Hub does when the pull limit is used up
-//	rebooted    the fake makes this file when EC2 is asked to reboot i-N
+//	NO-DATA     the registry has the image nokernel, and answers 503 when its data is asked for
+//	rebooted   the fake makes this file when EC2 is asked to reboot i-N
 //
 // The registry has each IMAGE_DIR/<name>.tar (from docker save) as <name>, an image without files
 // as "empty", and "big": the image "nokernel" with a layer of 3 GB of random data more. That
@@ -67,6 +68,10 @@ func main() {
 		mux.HandleFunc("/v2/", func(w http.ResponseWriter, r *http.Request) {
 			if on("LIMIT") {
 				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			if on("NO-DATA") && strings.HasPrefix(r.URL.Path, "/v2/nokernel/blobs/") {
+				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
 			if on("SLOW") && strings.Contains(r.URL.Path, "/blobs/") {

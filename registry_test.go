@@ -183,7 +183,8 @@ func TestJudge(t *testing.T) {
 	}
 }
 
-// A registry that stops sending data does not make export wait forever.
+// A registry that sends no data does not make export wait forever, and nothing is written: stage 0 wipes
+// disk 1 at the first bytes.
 func TestExportStall(t *testing.T) {
 	stallTimeout = 200 * time.Millisecond
 	t.Cleanup(func() { stallTimeout = 2 * time.Minute })
@@ -197,9 +198,13 @@ func TestExportStall(t *testing.T) {
 		}
 		images.ServeHTTP(w, r)
 	})
-	err := export(t.Context(), push(t, host+"/x:1"), io.Discard)
+	var out strings.Builder
+	err := export(t.Context(), push(t, host+"/x:1"), &out)
 	if !errors.Is(err, errStalled) || !unreachable(err) {
 		t.Errorf("got %v", err)
+	}
+	if out.Len() != 0 {
+		t.Errorf("wrote %d bytes, and the registry sent none", out.Len())
 	}
 }
 

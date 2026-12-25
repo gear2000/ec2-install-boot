@@ -134,7 +134,8 @@ func ssmFields(pings map[string]ping, id string) record {
 	return record{{"SSM", p.status}, {"SSM_LAST_PING", p.last}}
 }
 
-// fields are the keys, each with the file it comes from. With a broken file none of them is known.
+// fields are the keys, each with the file it comes from, and the order in which scripts run. With a broken file none
+// of them is known, and a list that is not valid has no order.
 func (w answer) fields() record {
 	var r record
 	for _, key := range keys[1:] {
@@ -142,6 +143,13 @@ func (w answer) fields() record {
 			r = append(r, field{key, nil}, field{key + "_FROM", nil})
 		} else {
 			r = append(r, field{key, w.found[key].value}, field{key + "_FROM", w.found[key].from})
+		}
+		if slices.Contains(scriptKeys, key) {
+			order := field{key + "_ORDER", nil}
+			if names, err := w.found[key].scripts(key); err == nil && w.broken == "" {
+				order.value = strings.Join(names, ",")
+			}
+			r = append(r, order)
 		}
 	}
 	return r
@@ -308,7 +316,6 @@ func riskier(name string, set bool) func(context.Context, *call) error {
 		var refused, cautions []string
 		for i, m := range machines {
 			after := m.with(name, set)
-			word, _ := after.next()
 			refuse := func(why string) { refused = append(refused, m.label()+": "+why) }
 			caution := func(why string) { cautions = append(cautions, m.label()+": "+why) }
 			switch {
@@ -346,7 +353,7 @@ func riskier(name string, set bool) func(context.Context, *call) error {
 					}
 					caution(file + " is set, so nothing will be installed until: ec2-install-boot instance clear-" + file + " " + m.id)
 				}
-			} else if word == nextInstall {
+			} else if after.wipes() {
 				caution("a pending install, set " + age(m.files["install"]) + " ago, would wipe disk 1 at the next boot. To cancel it: " +
 					"ec2-install-boot instance clear-install " + m.id)
 			}

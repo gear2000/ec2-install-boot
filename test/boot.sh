@@ -13,7 +13,8 @@
 set -euo pipefail
 s3=/tmp/s3 switches=/tmp/switches
 all='17-unreachable 11-memory 1-fresh 2a-rocky10 2b-ubuntu 2c-rocky9 3-reboot 4-hold 5-reinstall 6-local 7-corrupt
-  8-missing-image 9-killed-write 10-kexec 12-free 13-script 14-no-init 15-which-disk 16-data-disks 18-broken-definition'
+  8-missing-image 9-killed-write 10-kexec 12-free 13-scripts 14-no-init 15-which-disk 16-data-disks 18-broken-definition
+  19-scripts-install 20-no-data'
 
 if [ $# = 0 ]; then
   mkdir -p $s3/definitions $switches/i-{1..30}
@@ -342,6 +343,14 @@ data_disk() {
   mkfs.ext4 -q -O ^orphan_file,^metadata_csum_seed -d "$dir/data" "$@" "$file"
 }
 
+# script <name> <command>: put a script into S3 that says that it runs, and then runs the command. All cases
+# share the bucket, so the names have the number of the instance in them.
+script() {
+  printf '#!/bin/sh\necho "SCRIPT %s runs as $(id -un)"\n%s\n' "$1" "$2" > "$dir/script"
+  cli script set "$1" "$dir/script" --yes
+}
+built_in='exec /usr/local/lib/ec2-install-boot/boot.sh --built-in'
+
 # pair_case <pair>: install the pair on a new machine, boot it, and check that stage 2 runs on the
 # kernel of stage 1, which is its own: no modules had to be copied.
 pair_case() {
@@ -576,35 +585,98 @@ case $1 in
     [ "$available" -gt $((total * 80 / 100)) ] || fail "only $available of $total MB are available: $(probe free)"
     echo "PASS: free -m in stage 2 after the switch root, on 2048 MB of RAM: $(probe free). Stage 1 is gone from RAM"
     ;;
-  13-script)
-    # script <command>: put a script with this command in S3. The machine has STAGE0_SCRIPT for it.
-    script() {
-      printf '#!/bin/sh\necho "THE SCRIPT RUNS AS $(id -un)"\n%s\n' "$1" > "$dir/script"
-      cli script set case13.sh "$dir/script" --yes
-    }
-    script 'exit 3'
+  13-scripts)
+    # Nothing in this case may write to a disk. install is pending all the time.
+    first=10-first-$n.sh install=50-install-$n.sh last=90-last-$n.sh two=20-stage2-$n.sh
+    script "$first" true
+    script "$install" "$built_in"
+    script "$last" true
+    script "$two" true
     pair local
-    cli instance set "$id" --stage0-script case13.sh
+    cli instance set "$id" --stage0-scripts "$last,$install,$first" --stage2-scripts "$two"
+    orders install
     keep_disks
+    orders hold
+    holds
+    refuse SCRIPT
+    same_disks "hold with STAGE0_SCRIPTS"
+    cli instance clear-hold "$id" --yes
+    echo "PASS: hold wins over STAGE0_SCRIPTS: no script runs, and both disks stay byte-identical"
+    # The CLI refuses to delete a script that is named, so it is gone by hand.
+    rm "$s3/scripts/$two"
+    predicts scripts
+    boot
+    stays "SCRIPT $first runs as root" "running scripts/$install" "looking up" "scripts/$two does not exist" "nothing was written" \
+      "scripts/$install ended with status 1"
+    refuse "SCRIPT $last"
+    same_disks "one of STAGE2_SCRIPTS is missing"
+    echo "PASS: one of STAGE2_SCRIPTS is missing: the install stops before the first write. The script that called it has failed, the one after it does not run, and the report names it"
+    rm "$s3/scripts/$last"
+    predicts stage0-fails
+    boot
+    stays "scripts/$last does not exist"
+    refuse SCRIPT
+    same_disks "one of STAGE0_SCRIPTS is missing"
+    echo "PASS: one of STAGE0_SCRIPTS is missing: stage 0 stays before the first script runs, and both disks stay byte-identical"
+    # systemd mostly ends boot.sh before it can look if the script rebooted the machine.
+    script "$first" "systemctl reboot"
+    cli instance set "$id" --stage0-scripts "$first,$install"
+    boot
+    rebooted "$stage0" "SCRIPT $first runs as root"
+    refuse "SCRIPT $install"
+    same_disks "a script rebooted the machine"
+    echo "PASS: a stage 0 script that reboots the machine: no script runs after it, and nothing is written"
+    script "$first" true
+    cli instance set "$id" --stage0-scripts "$first"
+    boot
+    expect "$stage0" "SCRIPT $first runs as root" "the scripts are done: staying in stage 0" "Reached target multi-user.target"
+    refuse "looking up"
+    same_disks "no script called the built-in flow"
+    reports "stage 0 stays" "SCRIPT $first runs as root" "the scripts are done: staying in stage 0"
+    echo "PASS: no script calls the built-in flow: nothing is installed, stage 0 stays, and the report says that the scripts are done"
+    ;;
+  19-scripts-install)
+    # The lists are not in the order in which the scripts run.
+    first=10-first-$n.sh install=50-install-$n.sh last=90-last-$n.sh one=10-stage2-$n.sh two=20-stage2-$n.sh
+    script "$install" "$built_in"
+    for s in "$first" "$last" "$one" "$two"; do script "$s" true; done
+    pair local
+    cli instance set "$id" --stage0-scripts "$last,$install,$first" --stage2-scripts "$two,$one"
+    orders install
+    predicts scripts
+    boot
+    installs
+    in_order "SCRIPT $first runs as root" "SCRIPT $install runs as root" "looking up" "installed $stage2_image" "SCRIPT $last runs as root" \
+      "both stages are installed: rebooting into stage 1" || fail "the log has no '$missing' after the patterns before it"
+    [ "$(clean | grep -ac 'SCRIPT .* runs as')" = 3 ] || fail "each of the three scripts must run once"
+    echo "PASS: STAGE0_SCRIPTS run once, as root, sorted by name. One calls the built-in flow, which installs, and the reboot comes after the last one"
+    # The image nokernel has an older file in this directory.
+    files=$(debugfs -R 'ls -l /etc/ec2-install-boot/stage2.d' "$dir/disk1" 2> /dev/null | awk '$2 ~ /^100/ {print $2, $4, $NF}' | sort)
+    [ "$files" = "100755 0 $one"$'\n'"100755 0 $two" ] || fail "stage2.d on disk 1 has: $files"
+    for s in "$one" "$two"; do
+      cmp "$s3/scripts/$s" <(debugfs -R "cat /etc/ec2-install-boot/stage2.d/$s" "$dir/disk1" 2> /dev/null) || fail "$s on disk 1 is another file"
+    done
+    echo "PASS: an install puts the two STAGE2_SCRIPTS on disk 1 with mode 0755, and nothing else is in their directory"
+    to_stage2 "nothing is pending in S3"
+    refuse SCRIPT
+    echo "PASS: stage 1 runs no script and boots the stage 2 that a script installed"
+    ;;
+  20-no-data)
+    # Disk 1 has an older system. The registry has both images, and at first it sends no data of stage 2.
+    data_disk "$dir/disk1" -L TARGET_ROOT
+    sum1=$(sha256sum < "$dir/disk1")
+    pair local
+    touch "$switches/$id/NO-DATA"
     orders install
     boot
-    stays "running scripts/case13.sh" "THE SCRIPT RUNS AS root" "scripts/case13.sh ended with status 3"
-    same_disks "the script failed"
-    echo "PASS: a stage 0 script that fails: nothing is installed, stage 0 stays, and the report has the output of the script"
-    # systemd mostly ends boot.sh before it can say that the script reboots the machine.
-    script 'systemctl reboot'
-    boot
-    rebooted "$stage0" "THE SCRIPT RUNS AS root"
-    refuse "looking up"
-    same_disks "the script rebooted the machine"
-    echo "PASS: a stage 0 script that reboots the machine: stage 0 writes nothing after it"
-    script true
-    install_in_stage0
-    in_order "THE SCRIPT RUNS AS root" "scripts/case13.sh is done" "looking up" || fail "the script did not run first"
-    [ "$(clean | grep -ac 'THE SCRIPT RUNS')" = 1 ] || fail "the script did not run once"
-    to_stage2 "nothing is pending in S3"
-    refuse "THE SCRIPT"
-    echo "PASS: a stage 0 script runs first, once, as root. The install goes on after it, and stage 1 and stage 2 do not run it"
+    wait_log "wrote the stage 1 files of $stage1_image"
+    wait_log "installing $stage2_image on /dev/nvme"
+    wait_log "$unreachable"
+    [ "$(sha256sum < "$dir/disk1")" = "$sum1" ] || fail "disk 1 was written before the first bytes of its image came"
+    rm "$switches/$id/NO-DATA"
+    installs
+    in_order "installing" "$unreachable" "installing" "installed $stage2_image" || fail "the log has no '$missing' after the patterns before it"
+    echo "PASS: a registry that has the stage 2 image and sends no data: disk 1 stays byte-identical, stage 0 tries again, and installs when the data comes"
     ;;
   14-no-init)
     pair local

@@ -32,7 +32,7 @@ type command struct {
 	onInstance func(args []string, out io.Writer) error
 }
 
-const keyArgs = "[--stage0-script NAME] [--stage1-image IMAGE] [--stage2-image IMAGE] [--transition switchroot|kexec]"
+const keyArgs = "[--stage0-scripts LIST] [--stage2-scripts LIST] [--stage1-image IMAGE] [--stage2-image IMAGE] [--transition switchroot|kexec]"
 
 var commands []command
 
@@ -47,7 +47,7 @@ func init() {
 		{"definition delete", "NAME", "Refused while an instance uses it.", "", definitionDelete, nil},
 		{"script list", "[--json]", "", "json", scriptList, nil},
 		{"script show", "NAME", "The script itself, on stdout.", "", scriptShow, nil},
-		{"script set", "NAME FILE [--yes]", "Upload FILE as scripts/NAME, for STAGE0_SCRIPT. --yes replaces a script with other content.", "yes", scriptSet, nil},
+		{"script set", "NAME FILE [--yes]", "Upload FILE as scripts/NAME, for STAGE0_SCRIPTS and STAGE2_SCRIPTS. --yes replaces a script with other content.\nStage 0 runs it from its next boot on. Stage 2 gets it at the next install of a machine.", "yes", scriptSet, nil},
 		{"script delete", "NAME", "Refused while a definition or an instance names it.", "", scriptDelete, nil},
 		{"instance list", "[--definition NAME] [--ids] [--json]", "The instances of this bucket, where each one is, and what is wrong with it.\n--definition: only those that use NAME. --ids: only the IDs of those that run.", "json definition-filter ids", instanceList, nil},
 		{"instance show", "ID [--json]", "What is set, where each key comes from, where the instance is and what its next boot does.", "json", instanceShow, nil},
@@ -151,6 +151,7 @@ The bucket can also come from EC2_INSTALL_BOOT_BUCKET, the region and the creden
 settings, such as AWS_REGION and AWS_PROFILE. COMMAND --help prints the lines of one command.
 --reboot reboots each instance with EC2 after its file is written.
 --yes goes on after a warning. Without it, a command that needs it prints the warning and stops.
+LIST names scripts, with commas and no spaces: 10-disk.sh,50-install.sh. They run sorted by name.
 
 ` + operator + `
 On the instance, with the bucket from its tags:

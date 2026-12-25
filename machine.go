@@ -13,10 +13,10 @@ import (
 
 // answer is what the definition files give, and the mistakes in them.
 type answer struct {
-	found    map[string]setting
-	broken   string // the mistake that makes the lookup fail. Then each boot without hold ends in stage 0
-	noImages string // an image is missing, so an install fails
-	noScript string // the script is not there. Only stage 0 runs it, so only there it fails
+	found     map[string]setting
+	broken    string   // the mistake that makes the lookup fail. Then each boot without hold ends in stage 0
+	noStage0  []string // a list of scripts is not valid, or one of STAGE0_SCRIPTS is missing: stage 0 stays. Stage 1 does not look
+	noInstall []string // an image or one of STAGE2_SCRIPTS is missing: an install stops before the first write
 }
 
 // lookupKeys is the lookup of the instance, for the operator: a mistake is part of the answer.
@@ -32,20 +32,35 @@ func (a *account) lookupKeys(ctx context.Context, ownKey, group string) (answer,
 		return w, err
 	}
 	w.found = settings(files)
-	w.noImages = noImage(w.found, files)
-	if script := w.found["STAGE0_SCRIPT"]; script.value != "" {
-		_, there, err := a.get(ctx, scriptFile(script.value))
+	w.noInstall = present(noImage(w.found, files))
+	for _, key := range scriptKeys {
+		list := w.found[key]
+		names, err := list.scripts(key)
 		if err != nil {
-			return w, err
+			w.noStage0 = append(w.noStage0, err.Error())
 		}
-		if !there {
-			w.noScript = fmt.Sprintf("%s has STAGE0_SCRIPT=%s, but %s does not exist", script.from, script.value, scriptFile(script.value))
+		for _, name := range names {
+			_, there, err := a.get(ctx, scriptFile(name))
+			if err != nil {
+				return w, err
+			}
+			if there {
+				continue
+			}
+			missing := fmt.Sprintf("%s has %s=%s, but %s does not exist", list.from, key, list.value, scriptFile(name))
+			if key == "STAGE0_SCRIPTS" {
+				w.noStage0 = append(w.noStage0, missing)
+			} else {
+				w.noInstall = append(w.noInstall, missing)
+			}
 		}
 	}
 	return w, nil
 }
 
-func (w answer) mistakes() []string { return present(w.broken, w.noImages, w.noScript) }
+func (w answer) mistakes() []string {
+	return slices.Concat(present(w.broken), w.noStage0, w.noInstall)
+}
 
 // present returns the strings that are not empty.
 func present(all ...string) []string {
@@ -197,6 +212,7 @@ func (m machine) now() (string, time.Time) {
 const (
 	nextHold    = "hold"         // stage 0 stays and touches no disk
 	nextInstall = "install"      // stage 0 wipes disk 1 and installs
+	nextScripts = "scripts"      // stage 0 runs STAGE0_SCRIPTS. The bucket cannot tell if one of them calls the built-in flow
 	nextStage2  = "stage2"       // stage 2 boots. The bucket cannot tell when stage 0 stays for what is on disk 0
 	nextFails   = "stage0-fails" // stage 0 stays and says why
 )
@@ -204,37 +220,46 @@ const (
 // next says what the next boot does: one of the words, and a sentence. The decisions are those of
 // stage0.sh and stage1.sh. test/boot.sh compares the word with what the machine then does.
 func (m machine) next() (word, sentence string) {
-	transition, script := m.found["TRANSITION"].value, ""
-	if name := m.found["STAGE0_SCRIPT"].value; name != "" {
-		script = "runs " + scriptFile(name) + ", then "
-	}
 	installs := m.install && !m.local
+	stage2 := "stage 2 boots by " + m.found["TRANSITION"].value
+	if m.local {
+		stage2 += " (local)"
+	}
+	if m.local && m.install {
+		stage2 += ". install is left in S3"
+	}
+	now, _ := m.now()
 	switch {
 	case m.hold:
 		return nextHold, "stage 0 stays in memory and touches no disk (hold)"
 	case m.broken != "":
 		return nextFails, "stage 0 stays and says why: " + m.broken
-	case installs && m.noScript+m.noImages != "":
-		return nextFails, "stage 0 stays and writes nothing: " + strings.Join(present(m.noScript, m.noImages), "; ")
+	case !installs && (now == nowLeft || now == nowNotYet):
+		return nextStage2, stage2 // stage 0 does not run
+	case len(m.noStage0) > 0:
+		return nextFails, "stage 0 stays and writes nothing: " + strings.Join(m.noStage0, "; ")
+	}
+	// What the built-in flow of stage 0 does.
+	switch {
+	case installs && len(m.noInstall) > 0:
+		word, sentence = nextFails, "stays and writes nothing: "+strings.Join(m.noInstall, "; ")
 	case installs:
-		return nextInstall, "stage 0 " + script + "wipes disk 1, installs " + m.found["STAGE2_IMAGE"].value + " with stage 1 " +
-			m.found["STAGE1_IMAGE"].value + ", and stage 2 boots by " + transition
+		word, sentence = nextInstall, "wipes disk 1, installs "+m.found["STAGE2_IMAGE"].value+" with stage 1 "+
+			m.found["STAGE1_IMAGE"].value+", and "+stage2
+	default:
+		word, sentence = nextStage2, "boots stage 1, and "+stage2+
+			". Stage 0 stays when disk 0 has no stage 1, and once to say why stage 1 failed"
 	}
-	why := ""
-	if m.local {
-		why = " (local)"
+	if names, _ := m.found["STAGE0_SCRIPTS"].scripts(""); names != nil {
+		return nextScripts, "stage 0 runs " + strings.Join(names, ", ") + ", and stays when none of them calls the built-in flow. The flow " + sentence
 	}
-	if m.install {
-		why = " (local). install is left in S3"
-	}
-	if now, _ := m.now(); now == nowLeft || now == nowNotYet {
-		return nextStage2, "stage 2 boots by " + transition + why
-	}
-	if m.noScript != "" {
-		return nextFails, "stage 0 stays and says why: " + m.noScript
-	}
-	return nextStage2, "stage 0 " + script + "boots stage 1, and stage 2 boots by " + transition + why +
-		". Stage 0 stays when disk 0 has no stage 1, and once to say why stage 1 failed"
+	return word, "stage 0 " + sentence
+}
+
+// wipes says if the next boot can wipe disk 1. With STAGE0_SCRIPTS that is up to the scripts.
+func (m machine) wipes() bool {
+	word, _ := m.next()
+	return word == nextInstall || word == nextScripts && m.install && !m.local && len(m.noInstall) == 0
 }
 
 // with is the machine after a file is set or removed.

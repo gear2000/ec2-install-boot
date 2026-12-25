@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/google/go-containerregistry/pkg/name"
@@ -62,22 +63,72 @@ func (c *call) checkKeys(ctx context.Context, given map[string]string) error {
 			if _, err := name.ParseReference(value); err != nil {
 				return fmt.Errorf("--%s: %w", flagOf(key), err)
 			}
-		case "DEFINITION", "STAGE0_SCRIPT":
-			path, list := definitionFile(value), "definition list"
-			if key == "STAGE0_SCRIPT" {
-				path, list = scriptFile(value), "script list"
-			}
+		case "DEFINITION":
 			if !validName.MatchString(value) {
 				return fmt.Errorf("--%s: %q is not a valid name", flagOf(key), value)
 			}
-			if _, found, err := c.get(ctx, path); err != nil {
+			if _, found, err := c.get(ctx, definitionFile(value)); err != nil {
 				return err
 			} else if !found {
-				return fmt.Errorf("--%s: %s does not exist. ec2-install-boot %s shows what there is", flagOf(key), path, list)
+				return fmt.Errorf("--%s: %s does not exist. ec2-install-boot definition list shows what there is", flagOf(key), definitionFile(value))
+			}
+		case "STAGE0_SCRIPTS", "STAGE2_SCRIPTS":
+			names, err := scriptsOf(value)
+			if err != nil {
+				return fmt.Errorf("--%s: %w", flagOf(key), err)
+			}
+			for _, name := range names {
+				if _, found, err := c.get(ctx, scriptFile(name)); err != nil {
+					return err
+				} else if !found {
+					return fmt.Errorf("--%s: %s does not exist. ec2-install-boot script list shows what there is", flagOf(key), scriptFile(name))
+				}
 			}
 		}
 	}
 	return nil
+}
+
+// scriptKeys are the keys that list scripts.
+var scriptKeys = []string{"STAGE0_SCRIPTS", "STAGE2_SCRIPTS"}
+
+// scriptsOf returns the names in a list of scripts in the order in which the scripts run: in byte order, each one once.
+func scriptsOf(list string) ([]string, error) {
+	if list == "" {
+		return nil, nil
+	}
+	names := strings.Split(list, ",")
+	for _, name := range names {
+		if !validName.MatchString(name) {
+			return nil, fmt.Errorf("%q is not the name of a script. The form is 10-one.sh,20-two.sh, with no spaces", name)
+		}
+	}
+	slices.Sort(names)
+	return slices.Compact(names), nil
+}
+
+// scripts is scriptsOf for the key of a file. A mistake names both.
+func (s setting) scripts(key string) ([]string, error) {
+	names, err := scriptsOf(s.value)
+	if err != nil {
+		err = mistakef("%s: %s is %q: %v", s.from, key, s.value, err)
+	}
+	return names, err
+}
+
+func init() {
+	sortScripts = func(found map[string]setting) error {
+		for _, key := range scriptKeys {
+			names, err := found[key].scripts(key)
+			if err != nil {
+				return err
+			}
+			if names != nil {
+				found[key] = setting{strings.Join(names, ","), found[key].from}
+			}
+		}
+		return nil
+	}
 }
 
 func definitionList(ctx context.Context, c *call) error { return c.printNames(ctx, "definitions") }
@@ -146,7 +197,7 @@ func (c *call) writeDefinition(ctx context.Context, refuse func(there bool) erro
 	}
 	for _, change := range e.changes {
 		key, _, _ := strings.Cut(change, " ")
-		when := map[string]string{"STAGE0_SCRIPT": "the next boot of stage 0", "TRANSITION": "the next boot"}[key]
+		when := map[string]string{"STAGE0_SCRIPTS": "the next boot of stage 0", "TRANSITION": "the next boot"}[key]
 		if when == "" {
 			when = "the next install"
 		}
@@ -211,8 +262,12 @@ func (a *account) scriptUsers(ctx context.Context, script string) (users []strin
 			} else if err != nil {
 				return nil, nil, err
 			}
-			if f.d["STAGE0_SCRIPT"] == script {
-				users = append(users, e.key)
+			for _, key := range scriptKeys {
+				// Also in a list that is not valid: a character that no name has ends a name.
+				names := strings.FieldsFunc(f.d[key], func(r rune) bool { return !validName.MatchString("x" + string(r)) })
+				if slices.Contains(names, script) {
+					users = append(users, e.key+" ("+key+")")
+				}
 			}
 		}
 	}
@@ -260,13 +315,14 @@ func scriptSet(ctx context.Context, c *call) error {
 	}
 	if old.found && !c.yes {
 		return fmt.Errorf("nothing was written: %s has other content, and is named by: %s.\n"+
-			"It runs as root in stage 0. To see it: ec2-install-boot script show %s\nTo replace it: %s --yes",
+			"It runs as root on the machines. To see it: ec2-install-boot script show %s\nTo replace it: %s --yes",
 			key, cmp.Or(strings.Join(users, ", "), "no file"), script, c.typed)
 	}
 	if err := c.put(ctx, key, data, &old); err != nil {
 		return err
 	}
 	c.say("%s: written to %s. It is named by: %s", script, key, cmp.Or(strings.Join(users, ", "), "no file"))
+	c.say("%s: stage 0 runs this version from its next boot on. Stage 2 gets it only at the next install of a machine", script)
 	return nil
 }
 
@@ -285,7 +341,7 @@ func scriptDelete(ctx context.Context, c *call) error {
 		return fmt.Errorf("nothing was deleted: these files cannot be read, and may name %s:\n%w", script, broken)
 	}
 	if users != nil {
-		return fmt.Errorf("nothing was deleted: %s is named by %s. Remove it there first, with --stage0-script=", script, strings.Join(users, ", "))
+		return fmt.Errorf("nothing was deleted: %s is named by %s. Set these lists without it first", script, strings.Join(users, ", "))
 	}
 	if err := c.delete(ctx, key); err != nil {
 		return err

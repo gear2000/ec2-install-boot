@@ -4,6 +4,7 @@
 # main, which reads S3 and acts, and give_up, which runs when the metadata service or S3 cannot
 # be reached for 5 minutes.
 #   usage: boot.sh                    main, run again while it ends with 75
+#          boot.sh --built-in         stage 0 only, for a script of STAGE0_SCRIPTS: the same without the scripts
 #          boot.sh --hand-over WHY    stage 1 only: make stage 0 run at the next boot, and reboot
 set -euo pipefail
 shopt -s inherit_errexit
@@ -82,7 +83,7 @@ if [ "${1:-}" != --once ]; then
   limit=${EC2_INSTALL_BOOT_RETRY_SECONDS:-300} since=
   while :; do
     rc=0
-    "$0" --once || rc=$?
+    "$0" --once "$@" || rc=$?
     [ "$rc" = 75 ] || exit "$rc"
     since=${since:-$SECONDS}
     if [ $((SECONDS - since)) -ge "$limit" ]; then
@@ -94,4 +95,4 @@ if [ "${1:-}" != --once ]; then
     sleep 10
   done
 fi
-main
+main "${2:-}"

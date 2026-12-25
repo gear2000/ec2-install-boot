@@ -15,8 +15,8 @@ type reader interface {
 }
 
 // keys are the keys of a definition.env file, in the order they are written. DEFINITION is only for
-// the file of an instance. The others are looked up, each on its own.
-var keys = []string{"DEFINITION", "STAGE0_SCRIPT", "STAGE1_IMAGE", "STAGE2_IMAGE", "TRANSITION"}
+// the file of an instance. The others are looked up, each on its own and as a whole: lists are not merged.
+var keys = []string{"DEFINITION", "STAGE0_SCRIPTS", "STAGE2_SCRIPTS", "STAGE1_IMAGE", "STAGE2_IMAGE", "TRANSITION"}
 
 // definition is the content of a definition.env file: the keys that have a value.
 type definition map[string]string

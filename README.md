@@ -48,7 +48,7 @@ ec2-install-boot-group-id  = web        (optional)
 ```
 my-bucket/
 ├─ definitions/<name>/definition.env      what a group of machines installs. default/ is the fallback
-├─ scripts/<name>                         scripts for stage 0, which a definition.env names
+├─ scripts/<name>                         scripts for stage 0 and stage 2, which a definition.env names
 └─ instances/<instance id>/
    ├─ definition.env   (optional) what is different for this machine
    ├─ hold             (empty file; only the operator deletes it)
@@ -73,10 +73,12 @@ STAGE1_IMAGE=docker.io/config0/ec2-boot-image-rocky:10-stage1    OCI image of th
 STAGE2_IMAGE=docker.io/config0/ec2-boot-image-rocky:10           OCI image of the full OS for disk 1
 TRANSITION=switchroot                                            the default. kexec for a stage 2 whose
                                                                  kernel differs from that of stage 1
-STAGE0_SCRIPT=wipe-cache.sh                                      optional: stage 0 runs scripts/wipe-cache.sh first
+STAGE0_SCRIPTS=10-prepare-data-disk.sh,50-install.sh             optional: scripts/<name> objects, separated by commas,
+STAGE2_SCRIPTS=10-hostname.sh,20-join-cluster.sh                 with no spaces. See "Scripts"
 ```
 
-Each key is looked up on its own, in this order. The first file that has the key gives it:
+Each key is looked up on its own, in this order. The first file that has the key gives it. That holds for a list of
+scripts too: the list of an instance replaces the list of the definition, they are not merged.
 
 1. `instances/<instance id>/definition.env`. It can also have `DEFINITION=<name>`.
 2. `definitions/<DEFINITION>/definition.env`, or, without `DEFINITION`, `definitions/<group-id tag>/definition.env`.
@@ -86,32 +88,101 @@ Each key is looked up on its own, in this order. The first file that has the key
 A mistake in any of these files is an error, never a reason to try the next file: a line without `=`, a
 `TRANSITION` other than `switchroot` and `kexec`, `DEFINITION` in a definition. So a mistake in `default`
 stops every machine that boots without `hold`. `ec2-install-boot check` finds it. An unknown key is ignored with
-a warning. A missing `STAGE1_IMAGE` or `STAGE2_IMAGE` fails only an install.
+a warning. A missing `STAGE1_IMAGE` or `STAGE2_IMAGE`, or a missing script of `STAGE2_SCRIPTS`, fails only an install.
+A list of scripts with a mistake in it, or a missing script of `STAGE0_SCRIPTS`, keeps a machine in stage 0 when it gets
+there. Stage 1 ignores both lists, so stage 2 still boots.
 
-### A script for stage 0
+### Scripts
 
-- `STAGE0_SCRIPT=<name>` in any `definition.env` names `scripts/<name>` in the bucket. It is looked up like
-  every other key, so a script for one machine is a line in the file of that instance.
-- It runs only in stage 0: as root, after `hold` is checked and before anything else, once in each boot of
-  stage 0. Stage 1 and stage 2 never run it.
-- When it ends with 0, stage 0 goes on: it installs, or boots stage 1.
-- When it ends with anything else, or is not in the bucket, stage 0 writes nothing and stays. The report has
-  the last lines it printed, so it must not print secrets.
-- It can use `ec2-install-boot self`, `lookup` and `export`, and every tool of stage 0. It can also take over: a script
-  that reboots the machine is the last thing that runs.
+`STAGE0_SCRIPTS` run in stage 0, in place of what it does by itself. `STAGE2_SCRIPTS` go onto disk 1 during an install,
+and the stage 2 image runs them at every boot. Stage 1 gets nothing.
+
+- A name has letters, digits, dots, dashes and underscores, and begins with a letter or a digit. A space, an empty
+  item or another character is an error in the CLI and in `check`. On the machine, stage 0 says so, reports it and stays,
+  before any write.
+- The key only selects. The scripts run sorted by name, in byte order as `run-parts` does, NOT in the order of the
+  key. The number at the start of a name is how you order them. Use the same number of digits: `10-` comes before `9-`.
+- Every machine's role can read every script. Never put a password or a token in one.
+
+#### STAGE0_SCRIPTS
+
+Stage 0 checks `hold` first, and `hold` still means stay. Then it downloads all the scripts. If one is missing, it says so
+and stays, and nothing is written. Then it runs them as root, one after the other. The first one that does not end with 0
+stops it: stage 0 stays, and the report names the script.
+
+They run in place of the built-in flow: the install, and the reboot into stage 1. That flow is one command, which a
+script can call:
+
+```
+/usr/local/lib/ec2-install-boot/boot.sh --built-in
+```
+
+An example with `STAGE0_SCRIPTS=10-prepare-data-disk.sh,50-install.sh,90-report.sh`:
+
+```
+#!/bin/sh
+# 10-prepare-data-disk.sh: a filesystem for /data on the EBS volume attached as /dev/sdf, only when that volume is blank
+set -eu
+for disk in /dev/nvme*n1; do
+  nvme id-ctrl --raw-binary "$disk" > /run/id
+  [ "$(dd if=/run/id bs=1 skip=3072 count=32 status=none | tr -d ' \0' | sed 's|^/dev/||')" = sdf ] || continue
+  found=$(wipefs -n "$disk")  # on a line of its own: if wipefs fails, the script stops here
+  [ -n "$found" ] || mkfs.ext4 -q -L PERSISTENT -O ^orphan_file,^metadata_csum_seed "$disk"
+done
+```
+
+```
+#!/bin/sh
+# 50-install.sh
+exec /usr/local/lib/ec2-install-boot/boot.sh --built-in
+```
+
+```
+#!/bin/sh
+# 90-report.sh: what it prints is in the report of stage 0
+lsblk -o NAME,SIZE,LABEL
+```
+
+- A list without a script that calls the built-in flow never installs and never leaves stage 0. That is right for a machine
+  type that is only inspected. The report then says that the scripts are done.
+- The built-in flow does what stage 0 does without scripts. It also tries again for 5 minutes when S3 or a registry cannot be
+  reached. When it ends with 0, the next script runs, and the reboot into stage 1 comes after the last one.
+- The scripts run at every boot of stage 0, so each one must be safe to run again. When `90-report.sh` fails after an
+  install, stage 0 stays, and a reboot runs all three again.
+- A script can use `ec2-install-boot self`, `lookup` and `export`, and every tool of stage 0. A script that reboots the
+  machine is the last one that runs.
+- The report has the last lines that the scripts print. They must not print secrets.
+
+#### STAGE2_SCRIPTS
+
+During an install, stage 0 looks up the scripts together with the two images, before the wipe. It copies them with mode
+0755 into `/etc/ec2-install-boot/stage2.d/` on disk 1, and nothing else stays in that directory, also nothing that the image
+had there. Stage 0 places files only: it adds no unit and enables nothing in the installed system. Running them is the
+work of the stage 2 image. This is the contract of every stage 2 image:
+
+> At every boot, after the network is online, the image runs every executable file in that directory as root, in
+> sorted order, stops at the first failure, output in the journal. An empty or missing directory is not an error.
+
+- [ec2-boot-image-ubuntu](https://github.com/gear2000/ec2-boot-image-ubuntu) and
+  [ec2-boot-image-rocky](https://github.com/gear2000/ec2-boot-image-rocky) do it with `stage2-scripts.service`. An image
+  built `FROM` them has it too. An image from elsewhere, or an older tag of ours without that unit, must carry the same, or
+  `STAGE2_SCRIPTS` does nothing on it.
+- A script or a list that you change reaches a machine at its next install, not at its next boot.
 
 ## What each stage does
 
 ```
 Stage 0 boots (/stage0.true exists), says so in its report, and reads S3:
 ├─ hold          stay in memory with SSM, touch no disk, keep the flag.
-├─ STAGE0_SCRIPT run it. If it fails: stay.
+├─ scripts       STAGE0_SCRIPTS names some: run them in place of everything below, which is the built-in
+│                flow. One of them can call it. If one fails, or none of them leaves stage 0: stay.
 ├─ install (and no local)
-│                Look up STAGE1_IMAGE and STAGE2_IMAGE in their registries, and find disk 1. If an image or
-│                the disk is missing: stay, write nothing.
+│                Look up STAGE1_IMAGE and STAGE2_IMAGE in their registries and STAGE2_SCRIPTS in the bucket,
+│                and find disk 1. If one of them is missing: stay, write nothing.
 │                Write the stage 1 kernel and initramfs to disk 0 beside the old ones, sync, check them
 │                against stage1.sha256 as read back from the disk, and rename them; stage1-vmlinuz last.
-│                Wipe disk 1 and unpack STAGE2_IMAGE onto it. Delete install. Remove /stage0.true. Reboot.
+│                When the first bytes of STAGE2_IMAGE arrive, wipe disk 1 and unpack the image onto it, with
+│                the scripts. Delete install. Remove /stage0.true. Reboot.
 └─ else          disk 0 has no stage 1: stay in memory and say so. A new instance waits here.
                  the flag holds a reason from stage 1: say it, empty the flag, and stay.
                  else: remove /stage0.true and reboot into stage 1.
@@ -135,8 +206,8 @@ What stage 1 cannot do itself hands over to stage 0:
 If the metadata service, S3 or the registry cannot be reached (a network error, a time out, a download that
 breaks off, an answer 5xx, or 429: the pull limit is used up), the script says so and runs again every 10
 seconds. After 5 minutes stage 0 reboots, into stage 0 again, and stage 1 hands over to stage 0. Every other
-failure in stage 0, such as a wrong definition, missing rights or an image without an init, stops the script at
-once: the instance stays in stage 0, the report says why, and `install` stays in S3.
+failure in stage 0, such as a wrong definition, missing rights, an image without an init or one of your scripts that
+fails, stops it at once: the instance stays in stage 0, the report says why, and `install` stays in S3.
 
 A stage 1 image that does not boot cannot be recovered from S3: GRUB has no fallback. Rebuild the machine
 from the AMI.
@@ -179,7 +250,8 @@ changes it. Stage 2 checks it at boot, so make it with features its fsck knows. 
 `mkfs.ext4 -L PERSISTENT -O ^orphan_file,^metadata_csum_seed`.
 
 The images are streamed from the registry to the disk. Nothing passes through RAM or `/tmp`, so an image
-larger than the RAM installs.
+larger than the RAM installs. Disk 1 is wiped only when the first bytes of its image arrive: a registry that has the
+image and sends no data leaves the old system on it.
 
 Stage 0 and stage 1 take the time from the Amazon Time Sync Service at `169.254.169.123`.
 
@@ -198,10 +270,11 @@ Use a pair of commit tags in `definition.env`: `latest` moves.
 
 A stage 1 image holds `/stage1-vmlinuz`, `/stage1-initrd.img` and `/stage1.sha256`. The recipe is the target
 `stage1` of this repository's Dockerfile, with the boot image as `STAGE1_BASE`. It removes the SSM agent,
-sudo and the package manager, and keeps only the kernel modules stage 1 needs (nvme, ext4, ena, virtio).
-A stage 2 without modules of its own for that kernel gets a copy of only these.
+sudo, the package manager and the unit that runs scripts, and keeps only the kernel modules stage 1 needs (nvme,
+ext4, ena, virtio). A stage 2 without modules of its own for that kernel gets a copy of only these.
 
-`STAGE2_IMAGE` must have `/sbin/init` and `/usr/lib/systemd/systemd`. With `TRANSITION=kexec` it must also
+`STAGE2_IMAGE` must run the scripts in `/etc/ec2-install-boot/stage2.d/`, as "Scripts" says. It must have `/sbin/init` and
+`/usr/lib/systemd/systemd`. With `TRANSITION=kexec` it must also
 have `/boot/vmlinuz-<version>` and `initrd.img-<version>` or `initramfs-<version>.img`, and the initrd must
 be able to mount root by label from an NVMe disk. Stage 1 boots it with
 `root=LABEL=TARGET_ROOT ro console=ttyS0 selinux=0`.
@@ -224,7 +297,8 @@ The instance role, on a bucket in the region of the instance. Stage 0 and stage 
 
 "Allow tags in instance metadata" must be on. The instance needs 2 GB of RAM.
 
-Whoever may write `scripts/*` and a `definition.env` is root on the machines.
+Whoever may write `scripts/*` and a `definition.env` is root on the machines. Every machine can read all of `scripts/*`, so
+no script may hold a password or a token.
 
 The operator who runs the CLI:
 
@@ -250,6 +324,8 @@ where the machine is and what its next boot does.
 - `NOW=stage 0 stays`, and the report says that stage 1 could not boot stage 2: install again, as above. After a
   repair of the files in S3, `ec2-install-boot instance reboot i-0abc123` twice does it too: the first reboot only takes
   the reason away.
+- `NOW=stage 0 stays`, and the report says that the scripts are done: none of `STAGE0_SCRIPTS` called the built-in flow, or
+  that flow found no stage 1 on disk 0. Add a script that calls it, or set `install`, and reboot.
 - `NOW=stage 0 runs`, with new lines at every look: a registry or S3 cannot be reached. It goes on by itself.
 - Many machines stopped in stage 0 at once: `ec2-install-boot check`. It names the file with the mistake.
 - The machine cycles between stage 1 and stage 0: `ec2-install-boot instance hold i-0abc123`. Stage 0 stays at its next pass.
@@ -288,6 +364,7 @@ The bucket can also come from EC2_INSTALL_BOOT_BUCKET, the region and the creden
 settings, such as AWS_REGION and AWS_PROFILE. COMMAND --help prints the lines of one command.
 --reboot reboots each instance with EC2 after its file is written.
 --yes goes on after a warning. Without it, a command that needs it prints the warning and stops.
+LIST names scripts, with commas and no spaces: 10-disk.sh,50-install.sh. They run sorted by name.
 
   check [--json]
       Read the whole bucket, EC2 and the registries, and print each mistake and what to do.
@@ -295,8 +372,8 @@ settings, such as AWS_REGION and AWS_PROFILE. COMMAND --help prints the lines of
   definition list [--json]
   definition show NAME [--json]
       Each key an instance with this definition gets, and the file it comes from.
-  definition create NAME [--stage0-script NAME] [--stage1-image IMAGE] [--stage2-image IMAGE] [--transition switchroot|kexec]
-  definition set NAME [--stage0-script NAME] [--stage1-image IMAGE] [--stage2-image IMAGE] [--transition switchroot|kexec]
+  definition create NAME [--stage0-scripts LIST] [--stage2-scripts LIST] [--stage1-image IMAGE] [--stage2-image IMAGE] [--transition switchroot|kexec]
+  definition set NAME [--stage0-scripts LIST] [--stage2-scripts LIST] [--stage1-image IMAGE] [--stage2-image IMAGE] [--transition switchroot|kexec]
       Change the keys given and keep the others. An empty value removes a key: --transition=
   definition delete NAME
       Refused while an instance uses it.
@@ -304,7 +381,8 @@ settings, such as AWS_REGION and AWS_PROFILE. COMMAND --help prints the lines of
   script show NAME
       The script itself, on stdout.
   script set NAME FILE [--yes]
-      Upload FILE as scripts/NAME, for STAGE0_SCRIPT. --yes replaces a script with other content.
+      Upload FILE as scripts/NAME, for STAGE0_SCRIPTS and STAGE2_SCRIPTS. --yes replaces a script with other content.
+      Stage 0 runs it from its next boot on. Stage 2 gets it at the next install of a machine.
   script delete NAME
       Refused while a definition or an instance names it.
   instance list [--definition NAME] [--ids] [--json]
@@ -312,7 +390,7 @@ settings, such as AWS_REGION and AWS_PROFILE. COMMAND --help prints the lines of
       --definition: only those that use NAME. --ids: only the IDs of those that run.
   instance show ID [--json]
       What is set, where each key comes from, where the instance is and what its next boot does.
-  instance set ID... [--definition NAME] [--stage0-script NAME] [--stage1-image IMAGE] [--stage2-image IMAGE] [--transition switchroot|kexec]
+  instance set ID... [--definition NAME] [--stage0-scripts LIST] [--stage2-scripts LIST] [--stage1-image IMAGE] [--stage2-image IMAGE] [--transition switchroot|kexec]
       Change the keys given for these instances only. An empty value removes a key.
   instance install ID... [--reboot] [--yes]
       The next boot wipes disk 1 and installs stage 1 and stage 2.
@@ -358,13 +436,16 @@ ec2-install-boot instance install $(ec2-install-boot instance list --definition 
 
 What the commands promise:
 
-- Only `instance install` lets a machine wipe disk 1. `clear-hold`, `clear-local` and `reboot` stop when an `install` is
-  still there, and say so.
+- Only `instance install` lets the built-in flow wipe disk 1. `clear-hold`, `clear-local` and `reboot` stop when an
+  `install` is still there, and say so. What your own scripts do to a disk, no command can see.
 - `hold`, `local` and `clear-install` write first and look afterwards: nothing keeps you from stopping a machine.
 - Every other command that can wipe or reboot checks all instances, both images and the right to reboot before
   its first write. Then it goes from one instance to the next. If one fails, it names those that are left.
 - `--yes` is needed to install or reboot more than one instance, to let an older `install` run, to reboot an instance
   that is on hold, and to replace a script.
+- `script delete` refuses while a list of a definition or an instance names the script.
+- `instance show` and `definition show` print both lists, the file each one comes from, and as `STAGE0_SCRIPTS_ORDER` and
+  `STAGE2_SCRIPTS_ORDER` the order in which the scripts run.
 - A `definition.env` that somebody else changed in the meantime is not overwritten.
 - `--json` has the same names as the text. `null` means that it could not be read.
 - The exit status is 0, or 1 for an error or a refusal.
@@ -386,6 +467,8 @@ Rules for a fleet:
 
 - Try a new pair of images on one machine first, with `instance set` and `instance install --reboot`. Then change the definition.
 - The same for `TRANSITION`. It needs no install: a change in a definition acts at the next reboot of every machine that uses it.
+- A change of `STAGE0_SCRIPTS`, or of one of these scripts, acts at the next boot of stage 0. A change of `STAGE2_SCRIPTS`, or of
+  one of those, reaches a machine at its next install.
 - Set both images in the same file, from the same build. `check` warns about a mixed pair.
 - Stage 0 reads the files once, when it starts. An image that is set while it installs is not the one it installs: the report has
   the line `installed <image>`. Run `instance install --reboot` again if that is the old one.
@@ -466,11 +549,14 @@ through the CLI of that day and `--reboot`:
   1.1 GB and nothing in `/tmp`.
 
 Not proven:
-- What came after that day ran in QEMU and against the fake of AWS only, never on EC2: the report, `STAGE0_SCRIPT`,
-  the lookup of both images before an install, the shorter wait for the network in stage 0 and stage 1, the memory OS
-  without the drivers it never uses, and the commands `check`, `script`, `instance list` and `instance reboot`. Before a fleet uses
-  them, run `instance list`, `instance show`, `instance hold --reboot`, `instance clear-hold --reboot` and
-  `instance install --reboot` once on EC2.
+- What came after that day ran in QEMU and against the fake of AWS only, never on EC2: the report, `STAGE0_SCRIPTS` and
+  `STAGE2_SCRIPTS`, the lookup of both images before an install, the wipe of disk 1 at the first bytes of its image, the
+  shorter wait for the network in stage 0 and stage 1, the memory OS without the drivers it never uses, and the commands `check`,
+  `script`, `instance list` and `instance reboot`. Before a fleet uses them, run `instance list`, `instance show`,
+  `instance hold --reboot`, `instance clear-hold --reboot` and `instance install --reboot` once on EC2, the last one with scripts.
+- `STAGE2_SCRIPTS` from S3 to the run in stage 2. The test here installs them and checks the files on disk 1. That an image
+  runs such files is tested in the boot image repositories.
+- The example `10-prepare-data-disk.sh` on a real EBS volume. QEMU has no EBS device names.
 - Instance types other than `t3.small`, and regions other than ap-northeast-1.
 - `TRANSITION=kexec` on EC2. It ran in QEMU only.
 - A switch root that PID 1 accepts and then fails is not handed over. A switch root that `switch-root.sh` or

@@ -41,6 +41,10 @@ find "/lib/modules/$version" -name '*.ko*' | grep -vxF -f /tmp/keep | xargs rm -
 rm /tmp/depends /tmp/keep
 depmod "$version"
 
+# Stage 1 runs no scripts: this is what runs those of STAGE2_SCRIPTS in the boot image.
+rm -f /etc/systemd/system/stage2-scripts.service /etc/systemd/system/multi-user.target.wants/stage2-scripts.service \
+  /usr/local/sbin/stage2-scripts
+
 # The kernel runs /init from the initramfs. ec2-install-boot.service runs boot.sh.
 ln -s usr/lib/systemd/systemd /init
 systemctl enable ec2-install-boot

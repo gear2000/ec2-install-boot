@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -114,7 +115,13 @@ func pull(ctx context.Context, ref name.Reference, out io.Writer, alive func()) 
 	}
 	files := mutate.Extract(img)
 	defer files.Close()
-	_, err = io.Copy(out, onRead{files, alive})
+	in := bufio.NewReader(onRead{files, alive})
+	// Extract writes the end of a tar, 1024 zero bytes, also when it could not read the first layer. They
+	// must not go out: stage 0 wipes disk 1 at the first bytes.
+	if _, err := in.Peek(1025); err != nil && err != io.EOF {
+		return err
+	}
+	_, err = io.Copy(out, in)
 	return err
 }
 
