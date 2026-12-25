@@ -1,11 +1,34 @@
 #!/bin/bash
-# Runs once at each boot of the memory OS. An rc.local in S3 runs in place of everything below it.
+# Runs once at each boot of the memory OS. An rc.local in S3 runs in place of everything below the loop.
 set -euo pipefail
 shopt -s inherit_errexit
 
 say() { echo "ec2-install-boot: $*" >&2; }
 die() { say "$*"; exit 1; }
-trap '[ $? = 0 ] || say "FAILED, staying in the memory OS. The reason is above."' EXIT
+disk0=/mnt/disk0 root=/mnt/target
+
+# ec2-install-boot exits with 75 when the metadata service, S3 or a registry cannot be reached.
+# The loop then runs the script again from the start, and after 5 minutes of that it reboots.
+# Each run is a new process, so that errexit holds in it.
+if [ "${1:-}" != --once ]; then
+  limit=${EC2_INSTALL_BOOT_RETRY_SECONDS:-300} since=
+  while :; do
+    rc=0
+    "$0" --once || rc=$?
+    [ "$rc" = 75 ] || exit "$rc"
+    since=${since:-$SECONDS}
+    if [ $((SECONDS - since)) -ge "$limit" ]; then
+      say "the metadata service, S3 or the registry was not reachable for $limit seconds: rebooting"
+      systemctl reboot
+      exit 0
+    fi
+    say "cannot reach the metadata service, S3 or the registry: trying again in 10 seconds"
+    sleep 10
+  done
+fi
+# A run that ends with 75 leaves nothing mounted, so that the next run can mount again.
+trap 'rc=$?; umount -q $root $disk0 2>/dev/null || true
+  [ $rc = 0 ] || [ $rc = 75 ] || say "FAILED, staying in the memory OS. The reason is above."' EXIT
 
 state=$(ec2-install-boot self show)
 value() { sed -n "s/^$1=//p" <<< "$state"; }
@@ -20,17 +43,16 @@ fi
 
 say "running the baked script"
 cmdline='root=LABEL=TARGET_ROOT ro console=ttyS0 selinux=0'
-disk0=/mnt/disk0 root=/mnt/target
 mkdir -p $disk0 $root
 mount LABEL=BOOT_CTRL $disk0
 
 # ponytail: disk 1 is the NVMe disk besides disk 0 (label BOOT_CTRL) that has the label TARGET_ROOT.
-# If no disk has it, disk 1 is the only other NVMe disk. With more disks it is the one with the first
-# EBS device name (sdb before sdc), which EBS keeps in the NVMe identify data. Instance store is
-# skipped. Limits: a data disk attached without a disk 1 is taken for disk 1, and two-letter names
-# (xvdba) sort before xvdc.
+# If no disk has it, disk 1 is a blank disk: no filesystem and no partition table on the whole disk.
+# A disk with anything on it and without the label is never wiped. With more blank disks it is the
+# one with the first EBS device name (sdb before sdc), which EBS keeps in the NVMe identify data.
+# Instance store is skipped. Limit: two-letter names (xvdba) sort before xvdc.
 find_disk1() {
-  local boot others labelled disk name names=""
+  local boot others labelled disk signatures blank="" used="" name names=""
   udevadm settle
   boot=$(lsblk -npo PKNAME "$(blkid -L BOOT_CTRL)")
   [ -n "$boot" ] || die "cannot find the disk of the BOOT_CTRL partition"
@@ -44,11 +66,18 @@ find_disk1() {
     echo "$labelled"
     return
   fi
-  if [ "$(wc -l <<< "$others")" = 1 ]; then
-    echo "$others"
+  for disk in $others; do
+    # A plain assignment, so that a failing wipefs stops the script instead of reading as blank.
+    signatures=$(wipefs -n "$disk")
+    if [ -z "$signatures" ]; then blank+=" $disk"; else used+=" $disk"; fi
+  done
+  [ -n "$blank" ] || die "no disk to install on: ${used# } has data and not the label TARGET_ROOT." \
+    "It is never wiped. To install on it, wipe it (wipefs -a) or give it the label TARGET_ROOT."
+  if [ "$(wc -w <<< "$blank")" = 1 ]; then
+    echo "${blank# }"
     return
   fi
-  for disk in $others; do
+  for disk in $blank; do
     nvme id-ctrl --raw-binary "$disk" > /run/nvme-id
     name=$(dd if=/run/nvme-id bs=1 skip=3072 count=32 status=none | tr -d ' \0' | sed -E 's|^/dev/||; s/^(sd|xvd)//')
     [ -n "$name" ] || die "cannot tell which disk is disk 1: $disk has no EBS device name"
@@ -68,8 +97,10 @@ install_os() {  # install_os <image>
   # The two ext4 features are left out so that older target systems can check and mount the disk.
   mkfs.ext4 -qF -L TARGET_ROOT -O ^orphan_file,^metadata_csum_seed "$disk"
   mount "$disk" $root
+  # pipefail gives the status of tar. The status of export, 75 when the registry cannot be reached, wins.
   ec2-install-boot export "$image" |
-    tar -x -p --numeric-owner --xattrs --xattrs-include='*' -C $root
+    tar -x -p --numeric-owner --xattrs --xattrs-include='*' -C $root ||
+    exit $((PIPESTATUS[0] ? PIPESTATUS[0] : PIPESTATUS[1]))
 
   # The newest kernel that has an initrd: Debian and Ubuntu names, then Red Hat names.
   for k in $(printf '%s\n' $root/boot/vmlinuz-* | sort -V); do
@@ -84,6 +115,13 @@ install_os() {  # install_os <image>
   # systemd-resolved and NetworkManager from making their own. An empty machine-id is filled at boot.
   mkdir -p $root/{dev,etc,proc,run,sys,tmp}
   grep -qs TARGET_ROOT $root/etc/fstab || echo 'LABEL=TARGET_ROOT / ext4 defaults 0 1' >> $root/etc/fstab
+  # A filesystem labelled PERSISTENT is mounted on /data. It is never formatted or changed here.
+  if data=$(blkid -L PERSISTENT); then
+    grep -qs PERSISTENT $root/etc/fstab ||
+      echo "LABEL=PERSISTENT /data $(blkid -o value -s TYPE "$data") defaults,nofail 0 2" >> $root/etc/fstab
+    mkdir -p $root/data
+    say "the filesystem labelled PERSISTENT on $data will be mounted on /data"
+  fi
   value INSTANCE_ID > $root/etc/hostname
   [ -s $root/etc/hosts ] || echo '127.0.0.1 localhost' > $root/etc/hosts
   [ -L $root/etc/resolv.conf ] || [ -s $root/etc/resolv.conf ] || rm -f $root/etc/resolv.conf
