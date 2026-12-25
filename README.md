@@ -169,6 +169,7 @@ work of the stage 2 image. This is the contract of every stage 2 image:
   `STAGE2_SCRIPTS` does nothing on it.
 - That unit also waits for the mount of `/data` (`After=data.mount`), and another image should do the same. The mount is
   `nofail`, so the boot does not wait for it. A script that comes first writes to disk 1, and the next install wipes that.
+  When the disk of `/data` is missing, the scripts and `multi-user.target` come 90 seconds later. SSM does not wait.
 - A script or a list that you change reaches a machine at its next install, not at its next boot.
 
 ## What each stage does
@@ -459,12 +460,13 @@ What the commands promise:
 |---|---|
 | `stage 0 runs` | It installs, or tries again. `instance show` has the last lines. |
 | `stage 0 stays` | It waits for you. `instance show` says why. |
-| `left stage 0` | It rebooted into stage 1. When the last SSM ping is more than a minute later than that, stage 2 is up. |
+| `left stage 0` | It rebooted into stage 1. A plain reboot does not change this line, because it does not go through stage 0. |
 | `has not reached stage 0 yet` | `hold` or `install` is set, and stage 0 has not seen it: reboot the instance, or wait. |
 | `unknown: no report` | The instance has never booted a stage 0 that writes reports, or has no right to write one. |
 
 `SSM` is `Online`, `ConnectionLost` or `not registered`. The agent runs in stage 0 and in stage 2, so `Online` alone does not
-say which of them runs.
+say which of them runs, and AWS says it for minutes after an agent has gone. Stage 2 is up when `NOW` is `left stage 0` and
+`SSM_LAST_PING` is more than 10 seconds later than `NOW_SINCE` and than the last reboot.
 
 Rules for a fleet:
 
