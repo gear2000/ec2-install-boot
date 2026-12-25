@@ -1,4 +1,5 @@
-# The AMI made from disk.raw: disk 0 is a 2 GB volume with disk.raw on it, disk 1 an empty 8 GB volume.
+# The AMI made from disk.raw: disk 0 is a 2 GB volume with disk.raw on it, which has /stage0.true and no
+# stage 1, so a new instance boots stage 0. Disk 1 is an empty 8 GB volume.
 # Packer starts a small Ubuntu instance, attaches a new 2 GB volume, writes disk.raw onto it over SSH,
 # and registers a snapshot of that volume as the root of the AMI. Run it with "task ami".
 
@@ -54,7 +55,7 @@ source "amazon-ebssurrogate" "disk" {
   }
 
   ami_name                = local.tags.Name
-  ami_description         = "ec2-install-boot: disk 0 from disk.raw, disk 1 empty"
+  ami_description         = "ec2-install-boot: disk 0 boots stage 0, disk 1 empty"
   ami_architecture        = "x86_64"
   ami_virtualization_type = "hvm"
   ena_support             = true

@@ -1,0 +1,7 @@
+[Unit]
+Description=Hand over to stage 0, because the switch root to stage 2 failed
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/ec2-install-boot/boot.sh --hand-over "the switch root to stage 2 failed"

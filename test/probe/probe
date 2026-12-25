@@ -16,6 +16,7 @@ p "lsm: $(cat /sys/kernel/security/lsm 2>/dev/null), selinuxfs: $(ls -d /sys/fs/
 failed=$(systemctl --failed --plain --no-legend | awk '{print $1}' | tr '\n' ' ')
 p "failed: ${failed:-none}"
 p "root: $(findmnt -no SOURCE,FSTYPE,LABEL,OPTIONS /)"
+p "hostname: $(uname -n)"
 p "fstab: $(grep -v '^#' /etc/fstab | tr -s ' \t' ' ' | tr '\n' ';')"
 p "data: $(findmnt -no LABEL /data) $(cat /data/marker 2>/dev/null)"
 p "modules: $(ls -d "/lib/modules/$(uname -r)" 2>/dev/null) $(wc -l < /proc/modules) loaded, $(modprobe --version | tr '\n' ' ')"
@@ -46,5 +47,12 @@ p "net: ${net:-none}, default route via $(awk '$2 == "00000000" {print $1}' /pro
 p "dns: $(getent hosts registry-1.docker.io | head -n 1)"
 sync
 echo 3 > /proc/sys/vm/drop_caches
+# free -m when the image has it, else the same numbers from /proc/meminfo.
+if command -v free > /dev/null; then
+  p "free: $(free -m | awk '/^Mem:/ {print "total", $2, "used", $3, "free", $4, "available", $7, "MB"}')"
+else
+  p "free: $(awk '/^MemTotal:/ {t = $2} /^MemFree:/ {f = $2} /^MemAvailable:/ {a = $2}
+    END {printf "total %d used %d free %d available %d MB, from /proc/meminfo", t / 1024, (t - a) / 1024, f / 1024, a / 1024}' /proc/meminfo)"
+fi
 p "mem: $(grep -E '^(MemTotal|MemFree|MemAvailable|Buffers|Cached|Shmem|Slab):' /proc/meminfo | tr -s ' ' | tr '\n' ' ')"
 p "done"

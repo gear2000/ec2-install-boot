@@ -1,5 +1,7 @@
 [Unit]
 Description=Report the running system for the test
+Wants=network-online.target
+After=network-online.target
 
 [Service]
 Type=exec
