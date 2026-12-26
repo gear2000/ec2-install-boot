@@ -69,8 +69,8 @@ Precedence, always: `hold`, `local`, `install`.
 `definition.env` is text. Nothing runs it:
 
 ```
-STAGE1_IMAGE=docker.io/config0/ec2-boot-image-rocky:10-stage1    OCI image of the stage 1 kernel and initramfs
-STAGE2_IMAGE=docker.io/config0/ec2-boot-image-rocky:10           OCI image of the full OS for disk 1
+STAGE1_IMAGE=docker.io/config0/ec2-boot-image-rocky:10-stage1      OCI image of the stage 1 kernel and initramfs
+STAGE2_IMAGE=docker.io/config0/ec2-boot-image-rocky:10-stage2    OCI image of the full OS for disk 1
 TRANSITION=switchroot                                            the default. kexec for a stage 2 whose
                                                                  kernel differs from that of stage 1
 STAGE0_SCRIPTS=10-prepare-data-disk.sh,50-install.sh             optional: scripts/<name> objects, separated by commas,
@@ -165,8 +165,7 @@ work of the stage 2 image. This is the contract of every stage 2 image:
 
 - [ec2-boot-image-ubuntu](https://github.com/gear2000/ec2-boot-image-ubuntu) and
   [ec2-boot-image-rocky](https://github.com/gear2000/ec2-boot-image-rocky) do it with `stage2-scripts.service`. An image
-  built `FROM` them has it too. An image from elsewhere, or an older tag of ours without that unit, must carry the same, or
-  `STAGE2_SCRIPTS` does nothing on it.
+  built `FROM` them has it too. An image from elsewhere must carry the same, or `STAGE2_SCRIPTS` does nothing on it.
 - That unit also waits for the mount of `/data` (`After=data.mount`), and another image should do the same. The mount is
   `nofail`, so the boot does not wait for it. A script that comes first writes to disk 1, and the next install wipes that.
   When the disk of `/data` is missing, the scripts and `multi-user.target` come 90 seconds later. SSM does not wait.
@@ -260,16 +259,17 @@ Stage 0 and stage 1 take the time from the Amazon Time Sync Service at `169.254.
 
 ## Stage 1 images
 
-The boot image repositories publish a stage 1 beside each of their tags, as `<tag>-stage1`, made from the
-same build, so the pair has the same kernel:
+The boot image repositories publish a stage 1 and a stage 2 tag for every build, as `<tag>-stage1` and
+`<tag>-stage2`, from the same CI run, so the pair has the same kernel. The short tag without a suffix is
+the same image as `<tag>-stage2`. See [Own images](docs/own-images.md) to build your own pair.
 
 | Stage 2 | Stage 1 |
 |---|---|
-| `docker.io/config0/ec2-boot-image-ubuntu:latest`, `:<commit>` | `:latest-stage1`, `:<commit>-stage1` |
-| `docker.io/config0/ec2-boot-image-rocky:10`, `:<commit>-10` | `:10-stage1`, `:<commit>-10-stage1` |
-| `docker.io/config0/ec2-boot-image-rocky:9`, `:<commit>-9` | `:9-stage1`, `:<commit>-9-stage1` |
+| `docker.io/config0/ec2-boot-image-ubuntu:latest-stage2`, `:<commit>-stage2`, `26.04-stage2` | `:latest-stage1`, `:<commit>-stage1`, `26.04-stage1` |
+| `docker.io/config0/ec2-boot-image-rocky:10-stage2`, `:<commit>-10-stage2` | `:10-stage1`, `:<commit>-10-stage1` |
+| `docker.io/config0/ec2-boot-image-rocky:9-stage2`, `:<commit>-9-stage2` | `:9-stage1`, `:<commit>-9-stage1` |
 
-Use a pair of commit tags in `definition.env`: `latest` moves.
+Use a pair of commit tags in `definition.env`: moving tags such as `latest` and `10` change.
 
 A stage 1 image holds `/stage1-vmlinuz`, `/stage1-initrd.img` and `/stage1.sha256`. The recipe is the target
 `stage1` of this repository's Dockerfile, with the boot image as `STAGE1_BASE`. It removes the SSM agent,
@@ -431,7 +431,7 @@ The first machine, and then a group of them:
 ```
 export EC2_INSTALL_BOOT_BUCKET=my-bucket AWS_REGION=eu-west-1
 ec2-install-boot definition create web --stage1-image docker.io/config0/ec2-boot-image-rocky:<commit>-10-stage1 \
-                                       --stage2-image docker.io/config0/ec2-boot-image-rocky:<commit>-10
+                                       --stage2-image docker.io/config0/ec2-boot-image-rocky:<commit>-10-stage2
 ec2-install-boot instance install i-0abc123 --reboot
 ec2-install-boot instance show i-0abc123
 ec2-install-boot instance install $(ec2-install-boot instance list --definition web --ids) --reboot --yes
@@ -519,7 +519,10 @@ task cli -- instance show i-0abc123   # runs out/ec2-install-boot
 
 ## Make the AMI
 
-No local build is needed. It needs Docker, `task`, AWS credentials and a default VPC:
+Everyone builds the AMI once in their own AWS account. You can run `task ami` on a computer with Docker, `task` and
+AWS credentials, or use the sample in [examples/ami](examples/ami/).
+
+On a computer:
 
 ```
 git clone https://github.com/gear2000/ec2-install-boot && cd ec2-install-boot
@@ -540,11 +543,19 @@ HVM, with ENA and boot mode `legacy-bios`. Its disks are deleted when the instan
 - `/dev/sdb`: disk 1, 8 GB gp3, empty.
 
 Stage 0 comes only with the AMI: an install never changes it. For a new stage 0, make a new AMI and launch new machines
-from it. `STAGE0_COMMIT` in `instance show` says which one a machine has. An older stage 0 ignores the keys that it does
-not know, with a warning: it installs without your scripts.
+from it. `STAGE0_COMMIT` in `instance show` says which one a machine has.
 
-Old AMIs and their snapshots stay until you delete them. The GitHub Action does not make the AMI: it has no AWS
-credentials.
+### Sample GitHub Action
+
+Copy [examples/ami](examples/ami/) into your AMI repository (the workflow, `policy.json` and `trust.json`). Then:
+
+1. In IAM, create an OIDC identity provider for `token.actions.githubusercontent.com` if you do not have one.
+2. Create a role that trusts your repository with [trust.json](examples/ami/trust.json) (replace `ACCOUNT_ID`, `ORG` and `REPO`).
+3. Attach [policy.json](examples/ami/policy.json) to that role for the EC2 rights Packer needs with `amazon-ebssurrogate`.
+4. Set the repository variable `AWS_ROLE_ARN` to that role.
+5. Run the workflow manually, pick the region, and leave the default ec2-install-boot commit or set another `<commit>-disk` tag.
+
+The sample workflow has not been run from GitHub Actions. The build workflow of this repository does not make an AMI.
 
 ## Proven and not proven
 

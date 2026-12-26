@@ -1,0 +1,12 @@
+[Unit]
+Description=Example of own software on a boot image
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/jq -n '"hello from own image"'
+
+[Install]
+WantedBy=multi-user.target

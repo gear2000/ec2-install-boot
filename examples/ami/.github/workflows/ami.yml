@@ -1,0 +1,51 @@
+name: ami
+
+on:
+  workflow_dispatch:
+    inputs:
+      region:
+        description: AWS region for the AMI
+        required: true
+        default: ap-northeast-1
+      ec2_install_boot_commit:
+        description: Commit of gear2000/ec2-install-boot to build the AMI from
+        required: true
+        default: 08059e65082a1d6aea288af96712983f9cd757c9
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  ami:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ inputs.region }}
+
+      - name: Check out ec2-install-boot
+        uses: actions/checkout@v4
+        with:
+          repository: gear2000/ec2-install-boot
+          ref: ${{ inputs.ec2_install_boot_commit }}
+
+      - name: Install task
+        run: sudo snap install task --classic
+
+      - name: Make the AMI
+        id: packer
+        env:
+          AWS_DEFAULT_REGION: ${{ inputs.region }}
+        run: |
+          set -o pipefail
+          task ami DISK=docker.io/config0/ec2-install-boot:${{ inputs.ec2_install_boot_commit }}-disk 2>&1 | tee /tmp/packer.log
+          grep -oE 'ami-[0-9a-f]{8,17}' /tmp/packer.log | tail -1 > /tmp/ami-id.txt
+
+      - name: AMI id
+        run: |
+          ami=$(cat /tmp/ami-id.txt)
+          echo "## AMI" >> "$GITHUB_STEP_SUMMARY"
+          echo "$ami" >> "$GITHUB_STEP_SUMMARY"

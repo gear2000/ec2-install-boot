@@ -1,0 +1,32 @@
+version: '3'
+
+vars:
+  REGISTRY: docker.io
+  NAME: my-own-boot-image
+  IMAGE: '{{.REGISTRY}}/config0/{{.NAME}}'
+  EC2_INSTALL_BOOT: https://github.com/gear2000/ec2-install-boot.git#08059e65082a1d6aea288af96712983f9cd757c9
+
+tasks:
+  build:
+    desc: Build base, stage 1 from the ec2-install-boot recipe, and stage 2
+    cmds:
+      - docker build --target base -t {{.NAME}}-base .
+      - docker build --target stage1 --build-arg STAGE1_BASE={{.NAME}}-base -t {{.NAME}}-stage1 {{.EC2_INSTALL_BOOT}}
+      - docker build --target stage2 -t {{.NAME}}-stage2 .
+
+  test:
+    desc: Fail when the kernel of stage 1 and stage 2 differ
+    deps: [build]
+    cmds:
+      - docker build -q -f Dockerfile.paircheck .
+      - docker run --rm $(docker build -q -f Dockerfile.paircheck .)
+
+  push:
+    desc: Push <TAG>-stage1 and <TAG>-stage2 to Docker Hub. Needs a docker login
+    requires:
+      vars: [TAG]
+    cmds:
+      - docker tag {{.NAME}}-stage1 {{.IMAGE}}:{{.TAG}}-stage1
+      - docker tag {{.NAME}}-stage2 {{.IMAGE}}:{{.TAG}}-stage2
+      - docker push {{.IMAGE}}:{{.TAG}}-stage1
+      - docker push {{.IMAGE}}:{{.TAG}}-stage2

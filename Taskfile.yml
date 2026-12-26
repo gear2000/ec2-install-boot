@@ -139,6 +139,27 @@ tasks:
     cmds:
       - out/ec2-install-boot {{.CLI_ARGS}}
 
+  actionlint:
+    desc: Lint the GitHub Actions workflow files with actionlint in Docker
+    cmds:
+      - >-
+        docker run --rm -v "{{.ROOT_DIR}}:/repo" -w /repo rhysd/actionlint:1.7.7
+        -color .github/workflows/build.yml
+        examples/own-image/.github/workflows/build.yml
+        examples/ami/.github/workflows/ami.yml
+
+  example:
+    desc: Build examples/own-image with the stage 1 recipe of this checkout, and check the kernel
+    cmds:
+      - docker build --target base -t own-example-base examples/own-image
+      - docker build --target stage1 --build-arg STAGE1_BASE=own-example-base -t own-example-stage1 .
+      - docker build --target stage2 -t own-example-stage2 examples/own-image
+      - >-
+        docker tag own-example-stage1 my-own-boot-image-stage1 &&
+        docker tag own-example-stage2 my-own-boot-image-stage2 &&
+        img=$(docker build -q -f examples/own-image/Dockerfile.paircheck examples/own-image) &&
+        docker run --rm "$img"
+
   push:
     desc: Push the OCI image, the boot files as the tag "disk", and the CLI as the tag "cli". Needs a docker login to Docker Hub
     requires:

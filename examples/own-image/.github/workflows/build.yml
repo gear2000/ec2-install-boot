@@ -1,0 +1,36 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: docker.io
+  IMAGE: config0/my-own-boot-image
+  DOCKER_USER: config0
+  DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+  EC2_INSTALL_BOOT_COMMIT: 08059e65082a1d6aea288af96712983f9cd757c9
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install task
+        run: sudo snap install task --classic
+
+      - name: Build base, stage 1 and stage 2, and check the kernel
+        env:
+          TAG: ${{ github.sha }}
+        run: task build test
+
+      - name: Push the pair
+        if: github.ref == 'refs/heads/main'
+        env:
+          TAG: ${{ github.sha }}
+        run: task push
