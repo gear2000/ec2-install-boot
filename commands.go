@@ -165,6 +165,7 @@ type call struct {
 	out               io.Writer
 	typed             string // the command line, to repeat it with --yes
 	args              []string
+	listen            string
 	json, yes, reboot bool
 	ids               bool
 	definition        string            // only the instances that use it
@@ -207,6 +208,10 @@ func dispatch(args []string, out io.Writer) error {
 	bucketName := os.Getenv("EC2_INSTALL_BOOT_BUCKET")
 	if c.run != nil {
 		flags.StringVar(&bucketName, "bucket", bucketName, "")
+	}
+	if c.name == "ui" {
+		o.listen = "127.0.0.1:8484"
+		flags.StringVar(&o.listen, "listen", o.listen, "")
 	}
 	for _, f := range strings.Fields(c.flags) {
 		switch f {
@@ -274,6 +279,15 @@ func dispatch(args []string, out io.Writer) error {
 	}
 	return nil
 }
+
+// refusal is a command that stopped before it wrote what it was asked to. yes says that --yes goes on
+// in spite of it. A failure of AWS or a bad value is no refusal.
+type refusal struct {
+	msg string
+	yes bool
+}
+
+func (r refusal) Error() string { return r.msg }
 
 // field is one named value of the output. The value nil means that it could not be read: the text says
 // so, and the JSON has null.

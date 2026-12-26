@@ -229,8 +229,8 @@ func definitionDelete(ctx context.Context, c *call) error {
 		}
 	}
 	if users != nil {
-		return fmt.Errorf("nothing was deleted: definition %s is in use by %s.\nGive them another one first: "+
-			"ec2-install-boot instance set ID... --definition OTHER", name, strings.Join(users, ", "))
+		return refusal{msg: fmt.Sprintf("nothing was deleted: definition %s is in use by %s.\nGive them another one first: "+
+			"ec2-install-boot instance set ID... --definition OTHER", name, strings.Join(users, ", "))}
 	}
 	entries, err := c.list(ctx, "definitions/"+name+"/")
 	if err != nil {
@@ -275,28 +275,30 @@ func (a *account) scriptUsers(ctx context.Context, script string) (users []strin
 }
 
 func scriptShow(ctx context.Context, c *call) error {
-	data, found, err := c.get(ctx, scriptFile(c.args[0]))
-	if err == nil && !found {
-		err = fmt.Errorf("%s does not exist", scriptFile(c.args[0]))
-	}
+	obj, err := readScript(ctx, c.account, c.args[0])
 	if err != nil {
 		return err
 	}
-	_, err = c.out.Write(data)
+	_, err = c.out.Write(obj.data)
 	return err
 }
 
 func scriptSet(ctx context.Context, c *call) error {
-	script, key := c.args[0], scriptFile(c.args[0])
 	data, err := os.ReadFile(c.args[1])
 	if err != nil {
 		return err
 	}
+	return scriptUpload(ctx, c, c.args[0], data, c.args[1])
+}
+
+// scriptUpload writes scripts/NAME from data. label is the name in mistakes about empty content or line ends.
+func scriptUpload(ctx context.Context, c *call, script string, data []byte, label string) error {
+	key := scriptFile(script)
 	if len(bytes.TrimSpace(data)) == 0 {
-		return fmt.Errorf("%s is empty", c.args[1])
+		return fmt.Errorf("%s is empty", label)
 	}
 	if first, _, _ := bytes.Cut(data, []byte("\n")); bytes.ContainsRune(first, '\r') {
-		return fmt.Errorf("%s has Windows line ends, so stage 0 could not run it", c.args[1])
+		return fmt.Errorf("%s has Windows line ends, so stage 0 could not run it", label)
 	}
 	old, err := c.read(ctx, key)
 	if err != nil {
@@ -314,9 +316,9 @@ func scriptSet(ctx context.Context, c *call) error {
 		c.say("%s: these files cannot be read, and may name it too: %v", script, broken)
 	}
 	if old.found && !c.yes {
-		return fmt.Errorf("nothing was written: %s has other content, and is named by: %s.\n"+
+		return refusal{yes: true, msg: fmt.Sprintf("nothing was written: %s has other content, and is named by: %s.\n"+
 			"It runs as root on the machines. To see it: ec2-install-boot script show %s\nTo replace it: %s --yes",
-			key, cmp.Or(strings.Join(users, ", "), "no file"), script, c.typed)
+			key, cmp.Or(strings.Join(users, ", "), "no file"), script, c.typed)}
 	}
 	if err := c.put(ctx, key, data, &old); err != nil {
 		return err
@@ -338,10 +340,10 @@ func scriptDelete(ctx context.Context, c *call) error {
 		return err
 	}
 	if broken != nil {
-		return fmt.Errorf("nothing was deleted: these files cannot be read, and may name %s:\n%w", script, broken)
+		return refusal{msg: fmt.Sprintf("nothing was deleted: these files cannot be read, and may name %s:\n%v", script, broken)}
 	}
 	if users != nil {
-		return fmt.Errorf("nothing was deleted: %s is named by %s. Set these lists without it first", script, strings.Join(users, ", "))
+		return refusal{msg: fmt.Sprintf("nothing was deleted: %s is named by %s. Set these lists without it first", script, strings.Join(users, ", "))}
 	}
 	if err := c.delete(ctx, key); err != nil {
 		return err

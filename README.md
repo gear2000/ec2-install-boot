@@ -1,9 +1,27 @@
 # ec2-install-boot
 
+# EVERYTHING IS CONTROLLED BY FILES IN S3.
+
+The machines only read files in a bucket. The CLI, the UI, the images and the sample workflows here are starters:
+they write those files or build those images. Use them, change them, or write your own tool: see [Use your own tool](#use-your-own-tool).
+Test them in your own AWS account before you rely on them.
+
+<img src="docs/images/s3-control.svg" alt="Change one S3 bucket with the AWS CLI, ec2-install-boot CLI, API or your own tool. The UI calls the API. At boot each EC2 instance reads its files. Hold keeps the memory OS running with SSM. Local boots the installed OS. Install wipes disk 1 and installs. With no marker the installed OS boots. The instance writes a report to S3. If SSM is unreachable, reboot through EC2." width="1000">
+
+# A STUCK MACHINE NEEDS A REBOOT.
+
+A file in S3 does nothing until the machine boots. When a machine hangs and SSM does not answer, put the file you want
+(`hold` to look at it in the memory OS, `install` to start over) and reboot it with EC2:
+`aws ec2 reboot-instances --instance-ids ID`. This is an EC2 call and needs nothing from the machine: EC2 forces the reboot after a
+few minutes when the OS does not answer. Our CLI (`--reboot`, `instance reboot`) and the UI make the same call. Our tool cannot help
+when EC2 itself cannot reboot the machine: then stop and start it.
+
 Every boot of an EC2 instance lands in an OS that runs from RAM and reads S3 to learn what to do. That
 memory OS is the remote boot loader of the machine. To recover a machine, put a file in S3 and reboot
 it with the EC2 reboot call. You never need the serial console: the memory OS writes what it does into S3,
-and it has the SSM agent.
+and it has the SSM agent. The bucket is the contract, and any tool can write it: see [Use your own tool](#use-your-own-tool).
+
+![The machines page of the UI, with made-up machines](docs/images/machines.png)
 
 ## The three stages
 
@@ -174,6 +192,49 @@ work of the stage 2 image. This is the contract of every stage 2 image:
   When the disk of `/data` is missing, the scripts and `multi-user.target` come 90 seconds later. SSM does not wait.
 - A script or a list that you change reaches a machine at its next install, not at its next boot.
 
+## Use your own tool
+
+The machines obey only the files in the bucket and their tags. The CLI and the UI are a convenience: they write these same
+files, after checking them. A company can write its own API, pipeline or tool in place of them, or import nothing and use the AWS CLI.
+"The bucket" above is the contract.
+
+`B` is the bucket and `ID` the instance ID. A file acts only at the next boot of the machine.
+
+| You want | The change in S3 | Reboot |
+|---|---|---|
+| Install: wipe disk 1 and install both stages | `aws s3api put-object --bucket B --key instances/ID/install` | Yes. The wipe comes at the next boot. |
+| Cancel the install | `aws s3api delete-object --bucket B --key instances/ID/install` | No |
+| Hold: stay in stage 0 with SSM, touch no disk | `aws s3api put-object --bucket B --key instances/ID/hold` | Yes, to get there |
+| Clear hold | `aws s3api delete-object --bucket B --key instances/ID/hold` | Yes, to boot on. With `install` still there, it wipes. |
+| Local: boot stage 2, even with `install` there | `aws s3api put-object --bucket B --key instances/ID/local` | Yes |
+| Clear local | `aws s3api delete-object --bucket B --key instances/ID/local` | Yes. With `install` still there, it wipes. |
+| Change a definition | `aws s3api get-object --bucket B --key definitions/NAME/definition.env def.env`, edit it, then `aws s3api put-object --bucket B --key definitions/NAME/definition.env --body def.env --if-match ETAG` | By key: the images and `STAGE2_SCRIPTS` act at the next install, `TRANSITION` at the next reboot, `STAGE0_SCRIPTS` at the next boot of stage 0 |
+| Own values of one machine, or its `DEFINITION=NAME` | the same, with the key `instances/ID/definition.env`. These keys win over the definition. | As for the key |
+| Add or replace a script | `aws s3api put-object --bucket B --key scripts/NAME --body FILE` | A stage 0 script acts at the next boot of stage 0, a stage 2 script at the next install |
+| Read the report | `aws s3api get-object --bucket B --key instances/ID/report report.txt` | No |
+| See which files a machine has | `aws s3api list-objects-v2 --bucket B --prefix instances/ID/` | No |
+
+`put-object` writes the whole file. The CLI changes the keys you give and keeps the others, so an own tool reads the
+file first, changes the lines, and writes it back. `hold` wins over `local`, and `local` over `install`, as "The bucket" says.
+
+Two things are not in S3:
+
+- The reboot: `aws ec2 reboot-instances --instance-ids ID`. A file acts only at the next boot.
+- Whether a machine runs, and whether its SSM agent answers: EC2 and SSM say that.
+
+The machine does not ask anybody, so an own tool does these itself:
+
+- Confirm a wipe. The machine installs as soon as `install` is there.
+- Check that the images and the scripts exist. A missing one keeps the machine in stage 0 and writes nothing, but only after
+  the boot. `ec2-install-boot check --json` reads the whole bucket, EC2 and the registries, and exits 1 on an error. It can run in a pipeline.
+- Use `If-Match` when two people can edit the same definition. S3 then refuses the second write.
+
+S3 rights are the access control. `s3:PutObject` on `instances/*/install` is the right to wipe, and the same right on `hold`
+lets a person stop a machine. Whoever may write `scripts/*` or a `definition.env` is root on the machines, as "IAM permissions" says.
+A bucket policy or an IAM policy can limit a team to its own keys, such as `instances/i-0abc123/*` and `definitions/web/*`.
+S3 IAM looks at the key and the action only. It does not know EC2 tags or groups, so a team gets its machines as a list of IDs
+in the policy.
+
 ## What each stage does
 
 ```
@@ -338,6 +399,147 @@ where the machine is and what its next boot does.
 - No SSM 10 minutes after a reboot: `ec2-install-boot instance hold i-0abc123 --reboot`. If no new report comes 10
   minutes after that either, stage 1 itself does not boot: rebuild the machine from the AMI.
 
+## The UI
+
+> [!WARNING]
+> The UI and its API are experimental. We provide them as a starter. They are tested in a browser against a fake AWS, not on
+> real machines, and are not fully vetted. Try them in a test account first. An install wipes disk 1.
+
+`ec2-install-boot ui --bucket BUCKET` serves a web page and a JSON API for what the commands do. It listens on
+`127.0.0.1:8484` and nowhere else, and uses your AWS credentials for the bucket. There is no login.
+
+The program listens on the loopback address of the container it runs in, and a port that `docker run` publishes does not
+reach that address. The browser on your computer cannot reach it there. Take the program out of the `cli` image, as
+shown under The CLI, and run it on your computer.
+
+The pictures show made-up machines of `task ui-demo`.
+
+![Machines](docs/images/machines.png)
+
+The operator sees every machine with its state, its definition and its pending file. A machine that needs attention is first.
+
+![One machine](docs/images/machine.png)
+
+On a machine the operator reads what it did and what its next boot does, and holds, boots local, reboots or installs it.
+
+![The install question](docs/images/install-confirm.png)
+
+An install asks first, names the machine and says that disk 1 is wiped. Cancel changes nothing.
+
+![A definition](docs/images/definition.png)
+
+The operator edits the images, the transition and the scripts of a definition. A save that somebody else changed in the meantime is refused.
+
+![Scripts](docs/images/scripts.png)
+
+The operator uploads, reads and deletes scripts, and sees which definition uses each one.
+
+The user stories that `task ui-test` runs are in [docs/user-stories.md](docs/user-stories.md).
+
+## The UI for a team
+
+Not tested yet.
+
+One small private EC2 server runs the UI, and each person reaches it through an SSM tunnel. The UI keeps its loopback address,
+as today. The server needs no open port and no public address, when it can reach SSM, S3 and EC2. The checks of `check` and of
+`instance install` also ask the image registry. Without a route to it they say `not checked` for the images.
+
+1. Make an Amazon Linux 2023 instance on x86_64, with no public IP address and no inbound rule.
+2. Give it a role with the operator rights from "IAM permissions", and `AmazonSSMManagedInstanceCore`. The role is what the UI uses.
+3. Take the program out of the `cli` image, as under The CLI. On the server:
+
+   ```
+   sudo dnf install -y docker && sudo systemctl enable --now docker
+   id=$(sudo docker create --platform linux/amd64 docker.io/config0/ec2-install-boot:cli) \
+     && sudo docker cp "$id":/ec2-install-boot /usr/local/bin/ec2-install-boot && sudo docker rm "$id"
+   ```
+
+4. Write `/etc/systemd/system/ec2-install-boot-ui.service`:
+
+   ```
+   [Unit]
+   Description=ec2-install-boot UI
+   After=network-online.target
+   Wants=network-online.target
+
+   [Service]
+   Environment=AWS_REGION=eu-west-1
+   Environment=EC2_INSTALL_BOOT_BUCKET=my-bucket
+   ExecStart=/usr/local/bin/ec2-install-boot ui --listen 127.0.0.1:8484
+   DynamicUser=yes
+   Restart=on-failure
+
+   [Install]
+   WantedBy=multi-user.target
+   ```
+
+   Then `sudo systemctl daemon-reload && sudo systemctl enable --now ec2-install-boot-ui`.
+
+5. On your laptop, with the [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html):
+
+   ```
+   aws ssm start-session --target ID --document-name AWS-StartPortForwardingSession \
+     --parameters portNumber=8484,localPortNumber=8484
+   ```
+
+   Open `http://localhost:8484`.
+
+The policy of a person. It allows the one instance and the one document, and ending the own session. The condition makes SSM
+check the document too, so that no shell can be started with this policy:
+
+```
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "ssm:StartSession",
+      "Resource": [
+        "arn:aws:ec2:REGION:ACCOUNT:instance/ID",
+        "arn:aws:ssm:REGION::document/AWS-StartPortForwardingSession"
+      ],
+      "Condition": { "BoolIfExists": { "ssm:SessionDocumentAccessCheck": "true" } }
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["ssm:TerminateSession", "ssmmessages:OpenDataChannel"],
+      "Resource": "arn:aws:ssm:*:*:session/*",
+      "Condition": { "StringEquals": { "ssm:resourceTag/aws:ssmmessages:session-id": "${aws:userid}" } }
+    }
+  ]
+}
+```
+
+- AWS permissions decide who gets in.
+- Everyone who gets in has the rights of the server: to install, to wipe disk 1, to reboot, and to write scripts that run as root on the machines.
+- It has to be a server. A Lambda function cannot be the target of the tunnel.
+
+### With your own login
+
+Not tested, and the company builds it. Put a proxy or API Gateway in front of the UI, with a custom Lambda authorizer that asks the
+company's OAuth 2 server. Each action has its own path, so the authorizer can allow by method and path:
+
+| Method and path | What it does |
+|---|---|
+| `GET /api/...` | Reads: the bucket, the check, machines, definitions, scripts |
+| `POST /api/instances/hold`, `/local`, `/clear-install` | Set `hold` or `local`, or clear `install`. The body can ask for a reboot. |
+| `POST /api/instances/clear-hold`, `/clear-local`, `/reboot` | Clear `hold` or `local`, or reboot. This can let an `install` run. |
+| `POST /api/instances/install` | Install. This wipes disk 1. |
+| `POST /api/instances/forget` | Delete the folder of a machine that is gone |
+| `PUT /api/instances` | Own values of machines |
+| `POST /api/definitions/NAME`, `PUT`, `DELETE` | Create, change and delete a definition |
+| `PUT /api/scripts/NAME`, `DELETE` | Upload, replace and delete a script |
+
+Its limits:
+
+- The machine IDs, `reboot` and `yes` are in the JSON body, which an authorizer does not see. It cannot allow some machines only, and it cannot refuse `yes`.
+- The UI has no login and no session. The company provides the login page and the session.
+- The UI answers only on its loopback address, and only to the Host `localhost` or `127.0.0.1`. A proxy on the same server must stand
+  before it and send that Host. It must also remove the `Origin` header or set it to the same value, because the UI refuses a
+  change that comes from another origin.
+
+A company that wants rules per machine writes its own API on S3, as "Use your own tool" says.
+
 ## The CLI
 
 `ec2-install-boot` writes the files above, and checks them first. It is one static program. Take it out of its image:
@@ -412,6 +614,8 @@ LIST names scripts, with commas and no spaces: 10-disk.sh,50-install.sh. They ru
       Delete the folder of an instance that is gone. It does not terminate anything.
   version
       The commit this program was built from.
+  ui [--listen 127.0.0.1:8484]
+      Serve the UI and the JSON API on this computer, on a loopback address.
 
 On the instance, with the bucket from its tags:
 
@@ -496,6 +700,9 @@ task build   # writes out/vmlinuz, out/initrd.img, out/disk.raw (stage 0 and the
 task test    # runs the unit tests, tries the image of the CLI, then boots disk.raw in QEMU through the
              # three stages, with a fake of the metadata service, S3, EC2 and SSM, and a registry
 task unit    # the unit tests: every command of the CLI against that same fake
+task ui-demo # the UI on 127.0.0.1:8484 with sample machines. The fake AWS and Docker Hub run in the container
+task ui-test # clicks through the UI in Chromium, in Docker, against the demo, and writes pictures to out/ui
+task fmt     # formats the Go files with gofmt
 task qemu CASES="2 11"     # only some of the QEMU cases, by number (see test/boot.sh)
 task stage1 BASE=docker.io/config0/ec2-boot-image-rocky:<commit>-10 TAG=my-stage1   # a stage 1 image
 ```
@@ -505,7 +712,7 @@ Taskfile, and installs the same images as stage 2, pulled from Docker Hub by the
 machines with the CLI, and compares what `instance show` says about the next boot with what the machine does.
 The fake gives the instance and the operator only the rights listed above.
 
-The GitHub Action does both, and on `main` it pushes to Docker Hub:
+The GitHub Action runs `build`, `test` (which includes `unit`) and `ui-test`, and on `main` it pushes to Docker Hub:
 
 | Tag | What |
 |---|---|
@@ -596,5 +803,6 @@ Not proven:
   PID 1 refuses is.
 - An interactive Session Manager shell. Run Command only.
 - The CLI on macOS and on arm64. It is built, and nobody has run it.
+- The UI on real machines. It ran in a browser against a fake AWS only. The team setup with the SSM tunnel, and a login proxy in front of the UI, were not run at all.
 
 License: Apache License 2.0, see [LICENSE](LICENSE).

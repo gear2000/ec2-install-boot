@@ -73,6 +73,13 @@ func (s *Server) Calls() []string {
 	return calls
 }
 
+// Edit changes the instances while the server answers nobody else.
+func (s *Server) Edit(change func(instances map[string]*Instance)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	change(s.Instances)
+}
+
 // refused says if the caller may not do this, or if the test makes it fail. It answers then.
 func (s *Server) refused(w http.ResponseWriter, r *http.Request, call string) bool {
 	action, object, _ := strings.Cut(call, " ")

@@ -33,6 +33,15 @@ jobs:
           JOBS: 4
         run: task test
 
+      - name: Click through the UI in a browser
+        run: task ui-test
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ui-pictures
+          path: out/ui
+
       - name: Lint workflow files
         run: task actionlint
 

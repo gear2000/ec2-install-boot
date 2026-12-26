@@ -7,6 +7,7 @@ import (
 	"log"
 	"slices"
 	"strings"
+	"sync"
 )
 
 // reader is the part of S3 that the lookup uses.
@@ -87,10 +88,16 @@ func readFile(ctx context.Context, s reader, key string) (f file, found bool, er
 	return file{key, d}, found, err
 }
 
-var warned = map[string]bool{}
+// warned is the set of warnings printed. The UI runs commands at the same time, so the mutex guards it.
+var (
+	warned   = map[string]bool{}
+	warnedMu sync.Mutex
+)
 
 // warnOnce prints a warning once, also when a command reads the same file for many instances.
 func warnOnce(warning string) {
+	warnedMu.Lock()
+	defer warnedMu.Unlock()
 	if !warned[warning] {
 		warned[warning] = true
 		log.Print("warning: ", warning)

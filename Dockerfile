@@ -16,13 +16,14 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY *.go ./
+COPY ui/static/ ui/static/
 
 # The README is here for the test that compares its usage block with --help.
 FROM source AS unit-full
 COPY README.md ./
 COPY test/fakeaws/ test/fakeaws/
 COPY test/fake/ test/fake/
-RUN --mount=type=cache,target=/root/.cache/go-build go vet ./... && go test ./... && touch /ok
+RUN --mount=type=cache,target=/root/.cache/go-build ! gofmt -l . | grep . && go vet ./... && go test ./... && touch /ok
 
 # The stage 1 build is on the path of every boot: it must not link what only stage 0 and the operator use.
 FROM source AS unit-stage1

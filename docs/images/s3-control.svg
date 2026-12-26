@@ -1,0 +1,128 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="630" viewBox="0 0 1000 630" role="img" aria-labelledby="title desc">
+  <title id="title">Files in S3 decide</title>
+  <desc id="desc">Change one S3 bucket with the AWS CLI, ec2-install-boot CLI, API or your own tool. The UI calls the API. At boot each EC2 instance reads its files. Hold keeps the memory OS running with SSM. Local boots the installed OS. Install wipes disk 1 and installs. With no marker the installed OS boots. The instance writes a report to S3. If SSM is unreachable, reboot through EC2.</desc>
+  <defs>
+    <style>
+      text {font-family:Arial,"Liberation Sans",sans-serif;fill:#192f45;font-size:17px}
+      .heading {font-size:21px;font-weight:700}
+      .label {font-weight:700}
+      .sub {font-size:15px;fill:#475f74}
+      .code {font-family:"DejaVu Sans Mono",Consolas,monospace;font-size:15px;fill:#174e36}
+      .marker {font-family:"DejaVu Sans Mono",Consolas,monospace;font-size:18px;font-weight:700;fill:#994400}
+      .in,.out,.back {fill:none;stroke-linecap:round;stroke-linejoin:round;stroke-width:2.4}
+      .in {stroke:#3976bf;marker-end:url(#blue)}
+      .out {stroke:#dc720a;marker-end:url(#orange)}
+      .back {stroke:#368557;stroke-width:1.7;marker-end:url(#green)}
+    </style>
+    <marker id="blue" viewBox="0 0 10 10" markerWidth="4.5" markerHeight="4.5" refX="9" refY="5" orient="auto"><path fill="#3976bf" d="M0 0 10 5 0 10Z"/></marker>
+    <marker id="orange" viewBox="0 0 10 10" markerWidth="4.5" markerHeight="4.5" refX="9" refY="5" orient="auto"><path fill="#dc720a" d="M0 0 10 5 0 10Z"/></marker>
+    <marker id="green" viewBox="0 0 10 10" markerWidth="5.5" markerHeight="5.5" refX="9" refY="5" orient="auto"><path fill="#368557" d="M0 0 10 5 0 10Z"/></marker>
+    <symbol id="icon-s3" viewBox="0 0 200 200">
+      <path fill="#56a533" d="M16 41H184L166 159C157 188 43 188 34 159Z"/>
+      <path fill="#337c32" d="M16 41H62L70 176Q37 171 34 159Z"/>
+      <path fill="#247336" d="M184 41H138L130 176Q163 171 166 159Z"/>
+      <path fill="#78bd42" d="M62 45H138L130 176Q100 182 70 176Z"/>
+      <ellipse cx="100" cy="41" rx="84" ry="25" fill="#99d367"/>
+      <ellipse cx="100" cy="41" rx="74" ry="17" fill="#226731"/>
+      <path fill="#38893a" d="M37 50Q100 25 163 50Q100 67 37 50"/>
+      <path fill="none" stroke="#174d30" stroke-width="5" d="M31 84C-3 171 203 171 169 84"/>
+      <path fill="none" stroke="#e4f7cb" stroke-width="5" d="M31 81C-3 168 203 168 169 81"/>
+      <g fill="#19572d" stroke="#b7e88f" stroke-width="3"><circle cx="31" cy="81" r="7"/><circle cx="169" cy="81" r="7"/></g>
+    </symbol>
+    <symbol id="icon-ec2" viewBox="0 0 64 64">
+      <path stroke="#ce6105" stroke-width="4" stroke-linecap="round" d="M19 4V60M32 4V60M45 4V60M4 19H60M4 32H60M4 45H60"/>
+      <rect x="9" y="9" width="46" height="46" rx="8" fill="#ed7906"/>
+      <path fill="#ff9e19" d="M17 9H47Q55 9 55 17V47L47 55H17Q9 55 9 47V17Q9 9 17 9"/>
+      <rect x="19" y="19" width="26" height="26" rx="3" fill="#dc6200" stroke="white" stroke-width="3"/>
+      <circle cx="26" cy="26" r="2" fill="white"/>
+    </symbol>
+    <symbol id="icon-person" viewBox="0 0 48 48">
+      <circle cx="21" cy="13" r="10" fill="#3276c4"/>
+      <path fill="#245797" d="M3 43V38C3 20 39 20 39 38V43Z"/>
+      <rect x="20" y="26" width="27" height="19" rx="3" fill="#dbeeff" stroke="#fff" stroke-width="2"/>
+      <path d="M25 31L30 35 25 39M33 39H41" fill="none" stroke="#245797" stroke-width="2.5"/>
+    </symbol>
+    <symbol id="icon-terminal" viewBox="0 0 48 48">
+      <rect x="1" y="5" width="46" height="38" rx="5" fill="#245797"/>
+      <path fill="#75b8fa" d="M1 15V10Q1 5 6 5H42Q47 5 47 10V15Z"/>
+      <path stroke="white" stroke-width="3" fill="none" d="M9 21L17 28 9 35M22 35H36"/>
+    </symbol>
+    <symbol id="icon-browser" viewBox="0 0 48 48">
+      <rect x="2" y="5" width="44" height="38" rx="4" fill="#e1f1ff" stroke="#245797" stroke-width="3"/>
+      <path fill="#245797" d="M2 8H46V17H2Z"/>
+      <g fill="white"><circle cx="9" cy="11" r="2"/><circle cx="16" cy="11" r="2"/></g>
+      <path fill="#539aec" d="M8 22H18V37H8ZM22 22H40V26H22ZM22 30H35V34H22Z"/>
+    </symbol>
+    <symbol id="icon-api" viewBox="0 0 48 48">
+      <path fill="#245797" d="M24 1L45 13V35L24 47 3 35V13Z"/>
+      <path stroke="white" stroke-width="3" fill="none" d="M19 14Q14 14 14 19T9 24Q14 24 14 29T19 34M29 14Q34 14 34 19T39 24Q34 24 34 29T29 34"/>
+      <circle cx="24" cy="24" r="3" fill="#95d5ff"/>
+    </symbol>
+    <symbol id="icon-tool" viewBox="0 0 48 48">
+      <g stroke="#245797" stroke-width="8"><path d="M24 1V47M1 24H47M8 8L40 40M8 40L40 8"/></g>
+      <circle cx="24" cy="24" r="18" fill="#245797"/><circle cx="24" cy="24" r="10" fill="#c6e6ff"/><circle cx="24" cy="24" r="6" fill="white"/>
+    </symbol>
+    <symbol id="icon-file" viewBox="0 0 24 24">
+      <path fill="#fff" stroke="#368557" stroke-width="1.8" d="M4 2H14L20 8V22H4Z"/>
+      <path fill="none" stroke="#368557" stroke-width="1.8" d="M14 2V8H20M8 13H16M8 17H14"/>
+    </symbol>
+  </defs>
+  <rect width="1000" height="630" fill="#fafcfe"/>
+  <ellipse cx="460" cy="250" rx="91" ry="10" fill="#e0efe5"/>
+  <text x="32" y="51" class="heading" style="fill:#225b9b">Change the files</text>
+  <text x="460" y="53" text-anchor="middle" style="font-size:29px;font-weight:700;fill:#206837">Files in S3 decide</text>
+  <text x="700" y="51" class="heading" style="fill:#a94900">EC2 reads S3 at boot</text>
+  <use href="#icon-person" x="31" y="87" width="44" height="44"/>
+  <text x="88" y="106" class="label">AWS CLI</text>
+  <text x="88" y="127" class="sub">by hand</text>
+  <use href="#icon-terminal" x="31" y="173" width="44" height="44"/>
+  <text x="88" y="192" class="label">ec2-install-boot CLI</text>
+  <text x="88" y="213" class="sub">our Go program</text>
+  <use href="#icon-browser" x="31" y="261" width="44" height="44"/>
+  <text x="53" y="328" class="label" text-anchor="middle">Our UI</text>
+  <path class="in" d="M88 283H164"/>
+  <use href="#icon-api" x="177" y="261" width="44" height="44"/>
+  <text x="199" y="328" class="label" text-anchor="middle">Our API</text>
+  <use href="#icon-tool" x="31" y="371" width="44" height="44"/>
+  <text x="88" y="399" class="label">Your own tool</text>
+  <path class="in" d="M177 109H354"/>
+  <path class="in" d="M269 195C305 195 322 150 361 150"/>
+  <path class="in" d="M234 283C292 283 316 193 369 193"/>
+  <path class="in" d="M214 393C291 393 270 233 378 233"/>
+  <use href="#icon-s3" x="358" y="69" width="204" height="204"/>
+  <text x="460" y="188" text-anchor="middle" style="font-size:36px;font-weight:700;fill:white">S3</text>
+  <g class="files">
+    <use href="#icon-file" x="309" y="284" width="20" height="20"/>
+    <text class="code" x="337" y="300">definitions/web/definition.env</text>
+    <use href="#icon-file" x="309" y="316" width="20" height="20"/>
+    <text class="code" x="337" y="332">scripts/10-hostname.sh</text>
+    <path fill="#64a94b" d="M310 350H318L321 353H329V366H310Z"/>
+    <text class="code" x="337" y="364">instances/i-0abc123/</text>
+    <path d="M319 373V456H338M319 387H338M319 410H338M319 433H338" fill="none" stroke="#89b79a" stroke-width="1.6"/>
+    <text class="code" x="348" y="392">install</text>
+    <text class="code" x="348" y="415">hold</text>
+    <text class="code" x="348" y="438">local</text>
+    <text class="code" x="348" y="461" font-weight="700">report</text>
+  </g>
+  <path class="out" d="M562 121H682"/>
+  <path class="out" d="M558 166C615 166 624 229 682 229"/>
+  <path class="out" d="M550 207C661 207 599 337 682 337"/>
+  <use href="#icon-ec2" x="695" y="92" width="58" height="58"/>
+  <text class="marker" x="769" y="101">install</text>
+  <text x="769" y="127">Wipes disk 1 and</text>
+  <text x="769" y="149">installs the OS</text>
+  <use href="#icon-ec2" x="695" y="200" width="58" height="58"/>
+  <text class="marker" x="769" y="209">hold</text>
+  <text x="769" y="235">Stays in the memory</text>
+  <text x="769" y="257">OS with SSM</text>
+  <use href="#icon-ec2" x="695" y="308" width="58" height="58"/>
+  <text x="769" y="326" style="font-weight:700;font-size:18px;fill:#994400">No file or <tspan class="marker">local</tspan></text>
+  <text x="769" y="352">Boots the installed OS</text>
+  <path class="back" d="M711 381V436Q711 456 691 456H415"/>
+  <text x="562" y="443" text-anchor="middle" style="fill:#246e46;font-size:16px">What the machine did</text>
+  <rect y="480" width="1000" height="150" fill="#eaf2fb"/>
+  <text x="34" y="520" style="font-size:24px;font-weight:700">A file does nothing until the machine boots.</text>
+  <text x="34" y="554" style="font-size:20px">Stuck, and SSM does not answer? Reboot it with EC2:</text>
+  <text x="34" y="599" class="code" style="font-size:21px;font-weight:700;fill:#194e8b">aws ec2 reboot-instances --instance-ids i-0abc123</text>
+  <path class="out" style="stroke-width:3" d="M683 591H819Q845 591 845 565V434Q845 411 822 411H758Q737 411 737 390V377"/>
+</svg>
