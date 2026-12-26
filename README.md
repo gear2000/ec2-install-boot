@@ -69,12 +69,15 @@ Precedence, always: `hold`, `local`, `install`.
 `definition.env` is text. Nothing runs it:
 
 ```
-STAGE1_IMAGE=docker.io/config0/ec2-boot-image-rocky:10-stage1      OCI image of the stage 1 kernel and initramfs
-STAGE2_IMAGE=docker.io/config0/ec2-boot-image-rocky:10-stage2    OCI image of the full OS for disk 1
-TRANSITION=switchroot                                            the default. kexec for a stage 2 whose
-                                                                 kernel differs from that of stage 1
-STAGE0_SCRIPTS=10-prepare-data-disk.sh,50-install.sh             optional: scripts/<name> objects, separated by commas,
-STAGE2_SCRIPTS=10-hostname.sh,20-join-cluster.sh                 with no spaces. See "Scripts"
+# OCI image of the stage 1 kernel and initramfs
+STAGE1_IMAGE=docker.io/config0/ec2-boot-image-rocky:10-stage1
+# OCI image of the full OS for disk 1
+STAGE2_IMAGE=docker.io/config0/ec2-boot-image-rocky:10-stage2
+# the default. kexec for a stage 2 whose kernel differs from that of stage 1
+TRANSITION=switchroot
+# optional: scripts/<name> objects, separated by commas, with no spaces. See "Scripts"
+STAGE0_SCRIPTS=10-prepare-data-disk.sh,50-install.sh
+STAGE2_SCRIPTS=10-hostname.sh,20-join-cluster.sh
 ```
 
 Each key is looked up on its own, in this order. The first file that has the key gives it. That holds for a list of
@@ -273,7 +276,7 @@ Use a pair of commit tags in `definition.env`: moving tags such as `latest` and 
 
 A stage 1 image holds `/stage1-vmlinuz`, `/stage1-initrd.img` and `/stage1.sha256`. The recipe is the target
 `stage1` of this repository's Dockerfile, with the boot image as `STAGE1_BASE`. It removes the SSM agent,
-sudo, the package manager and the unit that runs scripts, and keeps only the kernel modules stage 1 needs (nvme,
+sudo, the package manager (Rocky only: Ubuntu keeps apt and dpkg) and the unit that runs scripts, and keeps only the kernel modules stage 1 needs (nvme,
 ext4, ena, virtio). A stage 2 without modules of its own for that kernel gets a copy of only these.
 
 `STAGE2_IMAGE` must run the scripts in `/etc/ec2-install-boot/stage2.d/`, as "Scripts" says. It must have `/sbin/init` and
@@ -432,6 +435,7 @@ The first machine, and then a group of them:
 export EC2_INSTALL_BOOT_BUCKET=my-bucket AWS_REGION=eu-west-1
 ec2-install-boot definition create web --stage1-image docker.io/config0/ec2-boot-image-rocky:<commit>-10-stage1 \
                                        --stage2-image docker.io/config0/ec2-boot-image-rocky:<commit>-10-stage2
+ec2-install-boot instance set i-0abc123 --definition web
 ec2-install-boot instance install i-0abc123 --reboot
 ec2-install-boot instance show i-0abc123
 ec2-install-boot instance install $(ec2-install-boot instance list --definition web --ids) --reboot --yes
@@ -478,7 +482,7 @@ Rules for a fleet:
 - The same for `TRANSITION`. It needs no install: a change in a definition acts at the next reboot of every machine that uses it.
 - A change of `STAGE0_SCRIPTS`, or of one of these scripts, acts at the next boot of stage 0. A change of `STAGE2_SCRIPTS`, or of
   one of those, reaches a machine at its next install.
-- Set both images in the same file, from the same build. `check` warns about a mixed pair.
+- Set both images in the same file, from the same build. `check` warns when the two image keys come from different files.
 - Stage 0 reads the files once, when it starts. An image that is set while it installs is not the one it installs: the report has
   the line `installed <image>`. Run `instance install --reboot` again if that is the old one.
 - Install a fleet from a private ECR repository, with commit tags. Docker Hub limits the pulls of one IP address,
@@ -549,11 +553,11 @@ from it. `STAGE0_COMMIT` in `instance show` says which one a machine has.
 
 Copy [examples/ami](examples/ami/) into your AMI repository (the workflow, `policy.json` and `trust.json`). Then:
 
-1. In IAM, create an OIDC identity provider for `token.actions.githubusercontent.com` if you do not have one.
-2. Create a role that trusts your repository with [trust.json](examples/ami/trust.json) (replace `ACCOUNT_ID`, `ORG` and `REPO`).
+1. In IAM, create an OIDC identity provider for `token.actions.githubusercontent.com` with the audience `sts.amazonaws.com`, if you do not have one.
+2. Create a role that trusts your repository with [trust.json](examples/ami/trust.json) (replace `ACCOUNT_ID`, `ORG`, `OWNER_ID`, `REPO` and `REPO_ID`; `gh api repos/ORG/REPO --jq '"\(.owner.id) \(.id)"'` prints both ids).
 3. Attach [policy.json](examples/ami/policy.json) to that role for the EC2 rights Packer needs with `amazon-ebssurrogate`.
 4. Set the repository variable `AWS_ROLE_ARN` to that role.
-5. Run the workflow manually, pick the region, and leave the default ec2-install-boot commit or set another `<commit>-disk` tag.
+5. Run the workflow manually, pick the region, and leave the default ec2-install-boot commit or enter the full commit SHA of a published build.
 
 The rights in `policy.json` were tried with a temporary session limited to exactly that policy, running `task ami` in one region. The sample workflow itself has not run on GitHub. The build workflow of this repository does not make an AMI.
 

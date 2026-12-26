@@ -7,5 +7,7 @@ FROM docker.io/config0/ec2-boot-image-rocky:e2a90c3e8f43b03d07f4112b1ddeee77d21b
 FROM base AS stage2
 RUN dnf install -y --setopt=install_weak_deps=False jq \
  && dnf clean all
+# Ubuntu instead:
+# RUN apt-get update && apt-get install -y jq && rm -rf /var/lib/apt/lists/*
 COPY own-image.service /etc/systemd/system/own-image.service
 RUN systemctl enable own-image.service

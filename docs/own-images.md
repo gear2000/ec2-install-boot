@@ -19,7 +19,7 @@ Stage 1 is built from `base`, not from the finished stage 2 image. The recipe pa
 
 1. Copy [examples/own-image](../examples/own-image/) into the root of a new empty repository.
 2. Add the secret `DOCKERHUB_TOKEN` (an access token of your registry) to the repository, and set `IMAGE`, `DOCKER_USER` and `RECIPE_COMMIT` in the `env` block at the top of `.github/workflows/build.yml`. `IMAGE` is a full name, such as `docker.io/YOUR_NAME/my-boot-image`.
-3. Edit the `Dockerfile`: change the `FROM` of `base` to the boot image you want, and put changes of the kernel there. Add your packages, files and units to `stage2`.
+3. Edit the `Dockerfile`: change the `FROM` of `base` to the boot image you want, and put changes of the kernel there. Add your packages, files and units to `stage2`. The sample installs `jq` with `dnf` for Rocky. For Ubuntu, use the `apt-get` line that the sample has as a comment.
 4. Push to `main`.
 
 The `Dockerfile` has two targets:
@@ -29,7 +29,10 @@ FROM docker.io/config0/ec2-boot-image-rocky:<commit>-10 AS base
 # What changes the kernel goes here.
 
 FROM base AS stage2
-RUN dnf install -y --setopt=install_weak_deps=False jq && dnf clean all
+RUN dnf install -y --setopt=install_weak_deps=False jq \
+ && dnf clean all
+# Ubuntu instead:
+# RUN apt-get update && apt-get install -y jq && rm -rf /var/lib/apt/lists/*
 COPY own-image.service /etc/systemd/system/own-image.service
 RUN systemctl enable own-image.service
 ```
@@ -41,45 +44,86 @@ CI builds `base`, builds stage 1 from it with the recipe of ec2-install-boot, bu
 ```bash
 export EC2_INSTALL_BOOT_BUCKET=my-bucket AWS_REGION=eu-west-1
 ec2-install-boot definition create web \
-  --stage1-image docker.io/you/my-own-boot-image:<commit>-stage1 \
-  --stage2-image docker.io/you/my-own-boot-image:<commit>-stage2
+  --stage1-image docker.io/YOUR_NAME/my-boot-image:<commit>-stage1 \
+  --stage2-image docker.io/YOUR_NAME/my-boot-image:<commit>-stage2
+ec2-install-boot instance set i-0abc123 --definition web
 ec2-install-boot check
 ec2-install-boot instance install i-0abc123 --reboot
 ```
 
 ## Private images in ECR
 
-Only Amazon ECR in the same AWS account as the instance is supported for private images. The instance role needs `ecr:GetAuthorizationToken`, `ecr:BatchGetImage` and `ecr:GetDownloadUrlForLayer` on the repository. See [IAM permissions](../README.md#iam-permissions) in the main README.
+Only Amazon ECR in the same AWS account as the instance is supported for private images. Start with an empty ECR repository and the repository of the sample.
 
-Against the sample workflow, three things change:
+1. Create the ECR repository.
 
-1. `IMAGE` names the ECR repository, which must exist: `ACCOUNT_ID.dkr.ecr.eu-west-1.amazonaws.com/my-boot-image`. `DOCKER_USER` and `DOCKERHUB_TOKEN` are not needed.
-2. The workflow gets AWS credentials with OIDC. Add `id-token: write` to `permissions`, and a step before the login:
+   ```bash
+   aws ecr create-repository --repository-name my-boot-image --region eu-west-1
+   ```
 
-```yaml
-permissions:
-  contents: read
-  id-token: write
-```
+2. Print the owner id and the repository id of your GitHub repository. GitHub puts both in the subject of its token.
 
-```yaml
-      - uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
-          aws-region: eu-west-1
-```
+   ```bash
+   gh api repos/OWNER/REPO --jq '"\(.owner.id) \(.id)"'
+   ```
 
-   The role needs `ecr:GetAuthorizationToken`, and `ecr:BatchCheckLayerAvailability`, `ecr:InitiateLayerUpload`, `ecr:UploadLayerPart`, `ecr:CompleteLayerUpload` and `ecr:PutImage` on the repository. [examples/ami/trust.json](../examples/ami/trust.json) is a trust policy for such a role.
-3. The step "Log in" becomes the ECR login:
+3. In IAM, create an OIDC identity provider for `token.actions.githubusercontent.com` with the audience `sts.amazonaws.com`, if you do not have one. Create a role with [examples/ami/trust.json](../examples/ami/trust.json). Replace `ACCOUNT_ID`, `ORG`, `OWNER_ID`, `REPO` and `REPO_ID`.
+4. Attach this push policy to the role. Replace `ACCOUNT_ID`.
 
-```yaml
-      - name: Log in
-        run: aws ecr get-login-password --region eu-west-1 | docker login --username AWS --password-stdin "${IMAGE%%/*}"
-```
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       {
+         "Effect": "Allow",
+         "Action": "ecr:GetAuthorizationToken",
+         "Resource": "*"
+       },
+       {
+         "Effect": "Allow",
+         "Action": [
+           "ecr:BatchCheckLayerAvailability",
+           "ecr:BatchGetImage",
+           "ecr:InitiateLayerUpload",
+           "ecr:UploadLayerPart",
+           "ecr:CompleteLayerUpload",
+           "ecr:PutImage"
+         ],
+         "Resource": "arn:aws:ecr:eu-west-1:ACCOUNT_ID:repository/my-boot-image"
+       }
+     ]
+   }
+   ```
 
-The push step stays as it is.
+5. Set the variable `AWS_ROLE_ARN` to the ARN of that role, in the repository of the image:
 
-The instance role still needs the ECR rights on that repository.
+   ```bash
+   gh variable set AWS_ROLE_ARN --body arn:aws:iam::ACCOUNT_ID:role/ROLE_NAME
+   ```
+
+6. In `.github/workflows/build.yml`, set `IMAGE` to `ACCOUNT_ID.dkr.ecr.eu-west-1.amazonaws.com/my-boot-image`. `DOCKER_USER` and `DOCKERHUB_TOKEN` are not needed. Add `id-token: write` to `permissions`, and a step before the login:
+
+   ```yaml
+   permissions:
+     contents: read
+     id-token: write
+   ```
+
+   ```yaml
+         - uses: aws-actions/configure-aws-credentials@v4
+           with:
+             role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+             aws-region: eu-west-1
+   ```
+
+7. Replace the step "Log in" with the ECR login. The push step stays as it is.
+
+   ```yaml
+         - name: Log in
+           run: aws ecr get-login-password --region eu-west-1 | docker login --username AWS --password-stdin "${IMAGE%%/*}"
+   ```
+
+8. Push to `main`. In the definition, use the ECR names of the pair. The instance role needs `ecr:GetAuthorizationToken` on `*`, and `ecr:BatchGetImage` and `ecr:GetDownloadUrlForLayer` on the repository. See [IAM permissions](../README.md#iam-permissions) in the main README.
 
 ## Another system than Ubuntu 26.04, Rocky 9 or Rocky 10
 
