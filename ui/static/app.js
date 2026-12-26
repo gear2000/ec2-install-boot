@@ -145,10 +145,13 @@ function answered(m) {
   return ping > Date.parse(m.NOW_SINCE) + 10000 && ping > (rebooted[m.INSTANCE_ID] || 0) + 10000;
 }
 
+// EC2 shows a terminated instance for about an hour and then forgets it. Both are gone, and both have a folder to forget.
+const isGone = m => m.EC2_STATE === 'gone' || m.EC2_STATE === 'terminated';
+
 function stateOf(m) {
   const files = filesOf(m);
   let s;
-  if (m.EC2_STATE !== 'running') s = [m.EC2_STATE === 'gone' ? 'Gone' : 'Stopped', 'off', null];
+  if (m.EC2_STATE !== 'running') s = [isGone(m) ? 'Gone' : 'Stopped', 'off', null];
   else if (m.NOW === 'stage 0 runs') s = [files.install ? 'Installing' : 'Stage 0 runs', 'moving', [20, 4]];
   else if (m.NOW === 'left stage 0' || (m.NOW === 'has not reached stage 0 yet' && files.local)) {
     s = answered(m) ? ['Stage 2', 'up', [31, 12]] : silent(m) ? ['No answer', 'needs', [31, 12]] : ['Moving', 'moving', [20, 4]];
@@ -406,7 +409,7 @@ async function machinesPage(_, params) {
       h('td', { 'data-l': 'Definition' }, m.DEFINITION ? link('#/definitions/' + m.DEFINITION, m.DEFINITION) : faint('not known')),
       h('td', { 'data-l': 'Pending file' }, filePills(m)),
       h('td', { 'data-l': 'Last seen' }, m.SSM_LAST_PING ? agoText(m.SSM_LAST_PING) : faint(m.SSM || 'not read')),
-      h('td', { class: 'c-act' }, m.EC2_STATE === 'gone' ? actionButton({ class: 'btn sm', onclick: () => actThenRoute('forget', [m]) }, 'Forget')
+      h('td', { class: 'c-act' }, isGone(m) ? actionButton({ class: 'btn sm', onclick: () => actThenRoute('forget', [m]) }, 'Forget')
         : link('#/machines/' + m.INSTANCE_ID, 'Open', 'btn sm')))));
     if (!list.length) tbody.replaceChildren(h('tr', {}, h('td', { colSpan: 7, class: 'none' }, 'No machine matches.')));
     updateSelection(list);

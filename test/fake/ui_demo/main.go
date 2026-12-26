@@ -6,6 +6,9 @@
 // The container must give index.docker.io the address 127.0.0.1. The fake of EC2 acts on a reboot as the machines do:
 // stage 0 writes its report a few seconds later, and the SSM agent answers again 12 seconds after the last report.
 //
+// The fake of AWS is on port 8486, which the UI and the AWS CLI use as their endpoint. Under /control it has what a test
+// needs and the UI cannot do: launch and end an instance, read the bucket, and read the calls that changed something.
+//
 // Used by: task ui-demo and task ui-test
 package main
 
@@ -17,6 +20,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"io"
@@ -24,12 +28,12 @@ import (
 	"math/big"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -46,6 +50,8 @@ const (
 	ubuntu = "docker.io/config0/ec2-boot-image-ubuntu"
 	// The commit that stage 0 puts in its reports.
 	commit = "5f0c1b8e7a3d49a6b2c1e8f04d7a9b3c6e1f2a85"
+	// The address of the fake of AWS, for the UI and for a person with the AWS CLI.
+	endpoint = "http://127.0.0.1:8486"
 )
 
 func must[T any](v T, err error) T {
@@ -110,7 +116,7 @@ func main() {
 	}
 
 	var images []string
-	for _, base := range []string{rocky + ":10", rocky + ":9", ubuntu + ":26.04"} {
+	for _, base := range []string{rocky + ":10", rocky + ":9", ubuntu + ":26.04", rocky + ":" + commit + "-10"} {
 		images = append(images, base+"-stage1", base+"-stage2")
 	}
 	caFile := serveHub(tmp, images)
@@ -135,8 +141,7 @@ func main() {
 		write("instances/"+id+"/report", text, ago)
 	}
 	// What stage 0 logs for an install, in its order: the last lines of its service.
-	installed := func(base, tag string) []string {
-		one, two := base+":"+tag+"-stage1", base+":"+tag+"-stage2"
+	installed := func(one, two string) []string {
 		return []string{
 			"looking up " + one + " and " + two,
 			"writing the stage 1 files of " + one + " to disk 0",
@@ -151,17 +156,17 @@ func main() {
 		web1, web2, web3, web4 = "i-0a1b2c3d4e5f60718", "i-0b7e41c9a2d835f06", "i-04c9d8e17f6a2b350", "i-0e52f1a6b9c3d7480"
 		api1, api2, db1        = "i-09d3a7c5e1f8b2640", "i-03f6b8d2a4e917c5d", "i-0c18e5f3d7a9b4262"
 	)
-	report(web1, "left", 3*time.Hour, installed(rocky, "9")...)
-	report(web2, "left", 26*time.Hour, installed(rocky, "9")...)
+	report(web1, "left", 3*time.Hour, installed(rocky+":9-stage1", rocky+":9-stage2")...)
+	report(web2, "left", 26*time.Hour, installed(rocky+":9-stage1", rocky+":9-stage2")...)
 	report(web3, "stays", 20*time.Minute, "hold is in S3: staying in stage 0. No disk is touched, and every other file in S3 is left as it is")
 	write("instances/"+web3+"/hold", "", 21*time.Minute)
-	report(web4, "runs", 90*time.Second, installed(rocky, "9")[:2]...)
+	report(web4, "runs", 90*time.Second, installed(rocky+":9-stage1", rocky+":9-stage2")[:2]...)
 	write("instances/"+web4+"/install", "", 3*time.Minute)
 	report(api1, "stays", 12*time.Minute,
 		"stage 1 could not boot stage 2: kernel panic - not syncing: VFS: Unable to mount root fs on unknown-block(259,2)",
 		"staying in stage 0. A reboot tries stage 1 again, and install in S3 installs both stages again")
-	report(api2, "left", 5*24*time.Hour, installed(ubuntu, "26.04")...)
-	report(db1, "left", 40*time.Hour, installed(rocky, "10")...)
+	report(api2, "left", 5*24*time.Hour, installed(ubuntu+":26.04-stage1", ubuntu+":26.04-stage2")...)
+	report(db1, "left", 40*time.Hour, installed(rocky+":10-stage1", rocky+":10-stage2")...)
 	write("instances/"+db1+"/definition.env", "TRANSITION=kexec\n", 40*time.Hour)
 
 	machine := func(name, group string, ping time.Duration) *fakeaws.Instance {
@@ -193,34 +198,95 @@ func main() {
 	// A reboot: stage 0 reports a little later, when it runs: with hold or install, and when it stayed before, because
 	// then it runs once more. The SSM agent answers last, more than 10 seconds after the report and the reboot, which is
 	// when the UI takes stage 2 as up.
+	env := append(os.Environ(),
+		"AWS_ENDPOINT_URL="+endpoint, "AWS_REGION=eu-west-1",
+		"AWS_ACCESS_KEY_ID="+fakeaws.OperatorKey, "AWS_SECRET_ACCESS_KEY=secret", "AWS_SESSION_TOKEN=",
+		"AWS_CONFIG_FILE=/none", "AWS_SHARED_CREDENTIALS_FILE=/none",
+		"SSL_CERT_FILE="+caFile,
+		"EC2_INSTALL_BOOT_BUCKET="+fakeaws.Bucket)
+	// The two images that stage 0 installs: what `instance show` says, as it reads the definitions and the own values.
+	imagesOf := func(id string) (string, string) {
+		show := exec.Command(os.Args[1], "instance", "show", id, "--json")
+		show.Env = env
+		out, err := show.Output()
+		var shown struct{ STAGE1_IMAGE, STAGE2_IMAGE string }
+		if err != nil || json.Unmarshal(out, &shown) != nil {
+			log.Printf("the images of %s are not known: %v", id, err)
+		}
+		return shown.STAGE1_IMAGE, shown.STAGE2_IMAGE
+	}
 	srv.Rebooted = func(id string) {
+		target := instances[id]
 		go func() {
 			time.Sleep(3 * time.Second)
 			switch {
 			case exists(id, "hold"):
 				report(id, "stays", 0, "hold is in S3: staying in stage 0. No disk is touched, and every other file in S3 is left as it is")
 			case exists(id, "install") && !exists(id, "local"):
-				report(id, "runs", 0, installed(rocky, "10")[0])
+				one, two := imagesOf(id)
+				report(id, "runs", 0, installed(one, two)[0])
 				time.Sleep(6 * time.Second)
-				check(os.Remove(filepath.Join(dir, "instances", id, "install")))
-				report(id, "left", 0, installed(rocky, "10")...)
+				os.Remove(filepath.Join(dir, "instances", id, "install"))
+				report(id, "left", 0, installed(one, two)...)
 			case lastWord(id) == "stays":
 				report(id, "left", 0, "nothing is pending in S3: rebooting into stage 1")
 			}
 			time.Sleep(12 * time.Second)
-			instances[id].Ping = time.Now()
+			target.Ping = time.Now()
 		}()
 	}
-	ts := httptest.NewServer(srv)
-	defer ts.Close()
+
+	// The control of a test. A new instance has not found a stage 1 on disk 0, as stage 0 says in its first report.
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /control/launch", func(w http.ResponseWriter, r *http.Request) {
+		id := fmt.Sprintf("i-0%016x", time.Now().UnixNano()&0xfffffffffffffff)
+		m := machine(r.URL.Query().Get("name"), r.URL.Query().Get("group"), 0)
+		srv.Edit(func(all map[string]*fakeaws.Instance) { all[id] = m })
+		report(id, "stays", 0, "nothing is pending in S3, and disk 0 has no stage 1: staying in stage 0. Put install in S3 to install both stages")
+		fmt.Fprint(w, id)
+	})
+	// state is the state that EC2 shows, or "gone" when it does not know the instance any more.
+	mux.HandleFunc("POST /control/state", func(w http.ResponseWriter, r *http.Request) {
+		id, state := r.URL.Query().Get("id"), r.URL.Query().Get("state")
+		srv.Edit(func(all map[string]*fakeaws.Instance) {
+			if state == "gone" {
+				delete(all, id)
+			} else {
+				all[id].State = state
+			}
+		})
+	})
+	mux.HandleFunc("GET /control/calls", func(w http.ResponseWriter, r *http.Request) {
+		check(json.NewEncoder(w).Encode(append([]string{}, srv.Calls()...)))
+	})
+	// keys lists the objects under a prefix, and file gives one.
+	mux.HandleFunc("GET /control/keys", func(w http.ResponseWriter, r *http.Request) {
+		var keys []string
+		filepath.WalkDir(dir, func(name string, d os.DirEntry, err error) error {
+			key, _ := filepath.Rel(dir, name)
+			if err == nil && !d.IsDir() && strings.HasPrefix(key, r.URL.Query().Get("prefix")) {
+				keys = append(keys, key)
+			}
+			return err
+		})
+		slices.Sort(keys)
+		check(json.NewEncoder(w).Encode(append([]string{}, keys...)))
+	})
+	mux.HandleFunc("GET /control/file", func(w http.ResponseWriter, r *http.Request) {
+		data, err := os.ReadFile(filepath.Join(dir, filepath.Clean("/"+r.URL.Query().Get("key"))))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		w.Write(data)
+	})
+	mux.Handle("/", srv)
+	go func() {
+		log.Fatal(http.ListenAndServe(":8486", mux))
+	}()
 
 	cmd := exec.Command(os.Args[1], "ui", "--listen", "127.0.0.1:8484")
-	cmd.Env = append(os.Environ(),
-		"AWS_ENDPOINT_URL="+ts.URL, "AWS_REGION=eu-west-1",
-		"AWS_ACCESS_KEY_ID="+fakeaws.OperatorKey, "AWS_SECRET_ACCESS_KEY=secret", "AWS_SESSION_TOKEN=",
-		"AWS_CONFIG_FILE=/none", "AWS_SHARED_CREDENTIALS_FILE=/none",
-		"SSL_CERT_FILE="+caFile,
-		"EC2_INSTALL_BOOT_BUCKET="+fakeaws.Bucket)
+	cmd.Env = env
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	// Keep the Host header so the UI checks it and the browser's origin.
 	proxy := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: "127.0.0.1:8484"})

@@ -46,18 +46,21 @@ tasks:
     cmds:
       - docker build --build-arg COMMIT={{.COMMIT}} --target boot --output type=local,dest=out .
 
-  # The demo forwards port 8485 to the UI on its loopback address. Port 443 stays in the container.
+  # The demo forwards port 8485 to the UI on its loopback address, and publishes the fake of AWS on 8486, for the AWS CLI
+  # with --endpoint-url. Port 443 stays in the container.
   ui-demo:
     desc: Start the UI on 127.0.0.1:8484 against fake AWS and a fake Docker Hub, with sample machines, definitions and scripts
     deps: [ui-bin]
     cmds:
       - >-
-        docker run --rm -p 127.0.0.1:8484:8485 --add-host index.docker.io:127.0.0.1 -v "{{.ROOT_DIR}}/out:/out:ro"
+        docker run --rm -p 127.0.0.1:8484:8485 -p 127.0.0.1:8486:8486 --add-host index.docker.io:127.0.0.1 -v "{{.ROOT_DIR}}/out:/out:ro"
         -v "{{.ROOT_DIR}}:/src:ro" -w /src golang:1.27 go run ./test/fake/ui_demo /out/ec2-install-boot
 
   # The browser shares the network of the demo, so that the UI is on its loopback address and port 443 is its own.
   ui-test:
-    desc: Click through the UI in Chromium, in Docker, against the demo. Writes the pictures to out/ui
+    desc: Click through the UI in Chromium, in Docker, against the demo. Writes the pictures to out/ui. TESTS picks the files
+    vars:
+      TESTS: '{{.TESTS | default "ui.test.js stories.test.js"}}'
     deps: [ui-bin]
     cmds:
       - docker rm -f ec2-install-boot-demo > /dev/null 2>&1; mkdir -p out/ui
@@ -65,10 +68,11 @@ tasks:
         docker run -d --rm --name ec2-install-boot-demo --add-host index.docker.io:127.0.0.1 -v "{{.ROOT_DIR}}/out:/out:ro"
         -v "{{.ROOT_DIR}}:/src:ro" -w /src golang:1.27 go run ./test/fake/ui_demo /out/ec2-install-boot
       - defer: docker rm -f ec2-install-boot-demo > /dev/null
+      - defer: docker logs ec2-install-boot-demo > out/ui/demo.log 2>&1
       - >-
         docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp --network container:ec2-install-boot-demo -v "{{.ROOT_DIR}}/test/ui:/test:ro" -v "{{.ROOT_DIR}}/out/ui:/shots"
         mcr.microsoft.com/playwright:v1.66.1-noble sh -c
-        'cd /tmp && npm install --silent playwright@1.66.1 && NODE_PATH=/tmp/node_modules node /test/ui.test.js'
+        'cd /tmp && npm install --silent playwright@1.66.1 && for t in {{.TESTS}}; do NODE_PATH=/tmp/node_modules node /test/$t || exit 1; done'
 
   fmt:
     desc: Format the Go files with gofmt, in Docker
