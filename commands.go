@@ -60,7 +60,8 @@ func init() {
 		{"instance clear-local", "ID... [--reboot] [--yes]", "", "reboot yes", riskier("local", false), nil},
 		{"instance reboot", "ID... [--yes]", "", "yes", riskier("", false), nil},
 		{"instance forget", "ID...", "Delete the folder of an instance that is gone. It does not terminate anything.", "", instanceForget, nil},
-		{"version", "", "The commit this program was built from.", "", versionCmd, nil},
+		{"version", "", "The commit this program was built from.", "", nil,
+			func(_ []string, out io.Writer) error { _, err := fmt.Fprintln(out, version); return err }},
 
 		{"self show", "", "What S3 says about this instance, for the boot scripts.", "", nil,
 			func(_ []string, out io.Writer) error {
@@ -175,11 +176,6 @@ var (
 	validName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 	validID   = regexp.MustCompile(`^i-[0-9a-f]+$`)
 )
-
-func versionCmd(ctx context.Context, c *call) error {
-	_, err := fmt.Fprintln(c.out, version)
-	return err
-}
 
 func flagOf(key string) string { return strings.ToLower(strings.ReplaceAll(key, "_", "-")) }
 
