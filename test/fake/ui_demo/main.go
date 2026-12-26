@@ -4,7 +4,7 @@
 //
 // The fake of Docker Hub is on 127.0.0.1:443 with its own certificate, which the UI trusts through SSL_CERT_FILE.
 // The container must give index.docker.io the address 127.0.0.1. The fake of EC2 acts on a reboot as the machines do:
-// it answers SSM again, and stage 0 writes its report a few seconds later.
+// stage 0 writes its report a few seconds later, and the SSM agent answers again 12 seconds after the last report.
 //
 // Used by: task ui-demo and task ui-test
 package main
@@ -190,10 +190,10 @@ func main() {
 		fields := strings.Fields(first)
 		return fields[len(fields)-1]
 	}
-	// A reboot: the SSM agent answers at once. Stage 0 reports a little later, when it runs: with hold or install,
-	// and when it stayed before, because then it runs once more.
+	// A reboot: stage 0 reports a little later, when it runs: with hold or install, and when it stayed before, because
+	// then it runs once more. The SSM agent answers last, more than 10 seconds after the report and the reboot, which is
+	// when the UI takes stage 2 as up.
 	srv.Rebooted = func(id string) {
-		instances[id].Ping = time.Now()
 		go func() {
 			time.Sleep(3 * time.Second)
 			switch {
@@ -207,6 +207,8 @@ func main() {
 			case lastWord(id) == "stays":
 				report(id, "left", 0, "nothing is pending in S3: rebooting into stage 1")
 			}
+			time.Sleep(12 * time.Second)
+			instances[id].Ping = time.Now()
 		}()
 	}
 	ts := httptest.NewServer(srv)

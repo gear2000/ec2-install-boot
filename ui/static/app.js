@@ -59,6 +59,7 @@ async function api(method, path, body, headers = {}) {
   const r = await fetch('/api/' + path, init);
   const data = await r.json();
   if (!r.ok) throw Object.assign(new ApiError(data.error), { status: r.status, output: data.output, needYes: data.need_yes === true });
+  if (method !== 'GET') loadCounts();
   return data;
 }
 
@@ -73,13 +74,42 @@ function toast(text) {
   setTimeout(() => t.remove(), 9000);
 }
 
-/* ---------- the dialog. ask resolves when the person has chosen: {reboot} for the button, null for the rest. ---------- */
+/* ---------- one action at a time. While one is asked about or runs, the action buttons are off. ---------- */
+let busy = false;
+let stale = false;
+
+function lockActions() {
+  for (const b of document.querySelectorAll('button[data-act]')) b.disabled = busy || stale || b.dataset.off === 'yes';
+}
+
+// actionButton is a button that starts an action. off: the machine cannot do it.
+const actionButton = (props, ...kids) => h('button', { type: 'button', ...props, 'data-act': 'yes', 'data-off': props.disabled ? 'yes' : null, disabled: props.disabled || busy || stale }, ...kids);
+
+// exclusive runs fn when no other action is on. A failure that is not an answer of the API is shown, and the action is not tried again.
+async function exclusive(fn) {
+  if (busy) return null;
+  busy = true;
+  lockActions();
+  try {
+    return await fn();
+  } catch (e) {
+    await ask({ title: 'Not done', parts: h('p', {}, `The request failed: ${e.message}. Read the page again to see what was done.`) });
+    return null;
+  } finally {
+    busy = false;
+    lockActions();
+  }
+}
+
+/* ---------- the dialog. ask resolves when the person has chosen: {reboot} for the button, null for the rest. ok is the text of the button, or a function of the box. ---------- */
 function ask({ title, parts = [], ok, danger, reboot }) {
   const dlg = $('#dlg');
-  const box = reboot === undefined ? null : h('label', { class: 'box' }, h('input', { type: 'checkbox', checked: reboot }), 'Reboot now');
+  const text = typeof ok === 'function' ? ok : () => ok;
+  let okButton = null;
+  const box = reboot === undefined ? null : h('label', { class: 'box' }, h('input', { type: 'checkbox', checked: reboot, onchange: e => { okButton.textContent = text(e.target.checked); } }), 'Reboot now');
+  okButton = ok && h('button', { class: 'btn ' + (danger ? 'wipe' : 'pri'), value: 'ok' }, text(reboot === true));
   const form = h('form', { method: 'dialog' }, h('h2', { id: 'dlg-t' }, title), parts, box,
-    h('div', { class: 'foot' }, h('button', { class: 'btn', value: 'cancel' }, ok ? 'Cancel' : 'Close'),
-      ok && h('button', { class: 'btn ' + (danger ? 'wipe' : 'pri'), value: 'ok' }, ok)));
+    h('div', { class: 'foot' }, h('button', { class: 'btn', value: 'cancel' }, ok ? 'Cancel' : 'Close'), okButton));
   dlg.replaceChildren(form);
   dlg.returnValue = '';
   return new Promise(resolve => {
@@ -104,14 +134,26 @@ const problemsOf = m => [].concat(m.PROBLEM || []).filter(Boolean);
 // silent: stage 0 left more than 10 minutes ago, and the SSM agent has not answered since.
 const silent = m => m.SSM !== null && Date.now() - Date.parse(m.NOW_SINCE) > 10 * 60 * 1000 && !(Date.parse(m.SSM_LAST_PING) >= Date.parse(m.NOW_SINCE));
 
+// rebooted is when this page last rebooted a machine, by id.
+const rebooted = {};
+
+// answered: stage 2 is up when the last SSM ping is more than 10 seconds later than the report and than the last reboot.
+// Without SSM there is the report alone.
+function answered(m) {
+  if (m.SSM === null) return true;
+  const ping = Date.parse(m.SSM_LAST_PING);
+  return ping > Date.parse(m.NOW_SINCE) + 10000 && ping > (rebooted[m.INSTANCE_ID] || 0) + 10000;
+}
+
 function stateOf(m) {
   const files = filesOf(m);
   let s;
   if (m.EC2_STATE !== 'running') s = [m.EC2_STATE === 'gone' ? 'Gone' : 'Stopped', 'off', null];
   else if (m.NOW === 'stage 0 runs') s = [files.install ? 'Installing' : 'Stage 0 runs', 'moving', [20, 4]];
-  else if (m.NOW === 'has not reached stage 0 yet') s = ['Waiting for stage 0', 'moving', [9, 12]];
+  else if (m.NOW === 'left stage 0' || (m.NOW === 'has not reached stage 0 yet' && files.local)) {
+    s = answered(m) ? ['Stage 2', 'up', [31, 12]] : silent(m) ? ['No answer', 'needs', [31, 12]] : ['Moving', 'moving', [20, 4]];
+  } else if (m.NOW === 'has not reached stage 0 yet') s = ['Waiting for stage 0', 'moving', [9, 12]];
   else if (m.NOW === 'stage 0 stays') s = files.hold ? ['Holding', 'parked', [20, 4]] : ['Stays in stage 0', 'needs', [20, 4]];
-  else if (m.NOW === 'left stage 0') s = silent(m) ? ['No answer', 'needs', [31, 12]] : ['Stage 2', 'up', [31, 12]];
   else s = ['No report', 'parked', null];
   if (s[1] !== 'off' && problemsOf(m).length) s[1] = 'needs';
   return { label: s[0], group: s[1], lamp: s[2] };
@@ -157,8 +199,8 @@ function bar(rows) {
 // What each action says, and what the button says that confirms it. box: the dialog asks first, and has a box
 // to reboot now. reboots: the action is a reboot.
 const VERBS = {
-  install: { title: 'Install', ok: 'Wipe disk 1 and install', box: true, danger: true,
-    text: 'The next boot wipes disk 1 and installs stage 1 and stage 2. What is on disk 1 is lost.' },
+  install: { title: 'Install', ok: reboot => (reboot ? 'Wipe disk 1, install and reboot' : 'Set install'), box: true, danger: true,
+    text: 'The wipe comes at the next boot of the machine, not now. It installs stage 1 and stage 2, and what is on disk 1 is lost.' },
   reboot: { title: 'Reboot', ok: 'Reboot', reboots: true },
   hold: { title: 'Hold', ok: 'Hold', box: true, text: 'The next boot stays in stage 0, with SSM, and touches no disk.' },
   local: { title: 'Boot local', ok: 'Boot local', box: true, text: 'The next boots boot stage 2, also with install there.' },
@@ -169,18 +211,23 @@ const VERBS = {
 };
 
 // The button of the second dialog says what the API then does.
-const okText = (verb, reboot) => (verb === 'install' || verb === 'reboot' || !reboot ? VERBS[verb].ok : VERBS[verb].ok + ' and reboot');
+const okText = (verb, reboot) => {
+  const ok = VERBS[verb].ok;
+  return typeof ok === 'function' ? ok(reboot) : verb === 'reboot' || !reboot ? ok : ok + ' and reboot';
+};
 
-// act does one action on machines. A machine that runs can be rebooted at once, and the dialog asks. It asks the API
-// without "yes" first. It resolves when the person and the API are done: null when nothing was sent, else {done, reboot}.
-async function act(verb, ids, name, running = true) {
+// act does one action on machines, with labels the names to show. The dialog asks first, for every reboot too, and names the
+// machines. It asks the API without "yes" first. It resolves when the person and the API are done: null when nothing was
+// sent, else {done, reboot}.
+async function act(verb, ids, labels, running = true) {
   const v = VERBS[verb];
-  const who = name || (ids.length === 1 ? ids[0] : plural(ids.length, 'machine'));
+  const who = labels.length === 1 ? labels[0] : plural(ids.length, 'machine');
   let reboot = !!v.reboots;
-  if (v.box) {
-    const go = await ask({ title: `${v.title} ${who}?`, parts: h('p', {}, v.text), ok: v.ok, danger: v.danger, reboot: running ? true : undefined });
+  if (v.box || v.reboots) {
+    const names = h('ul', { class: 'who' }, ids.map((id, i) => h('li', {}, labels[i] === id ? code(id) : [labels[i], ' ', code(id)])));
+    const go = await ask({ title: `${v.title} ${who}?`, parts: [v.text && h('p', {}, v.text), names], ok: v.ok, danger: v.danger, reboot: v.box && running ? true : undefined });
     if (!go) return null;
-    ({ reboot } = go);
+    if (v.box) ({ reboot } = go);
   }
   return send(verb, ids, reboot, false, who);
 }
@@ -188,7 +235,9 @@ async function act(verb, ids, name, running = true) {
 async function send(verb, ids, reboot, yes, who) {
   const v = VERBS[verb];
   try {
+    const sentAt = Date.now();
     const r = await api('POST', 'instances/' + verb, { ids, reboot, yes });
+    if (reboot) for (const id of ids) rebooted[id] = sentAt;
     toast(r.output);
     return { done: true, reboot };
   } catch (e) {
@@ -216,7 +265,15 @@ async function confirmThen(title, parts, ok, call) {
 
 /* ---------- the shell ---------- */
 const counts = {};
+const countSeq = {};
 let lastRead = '';
+
+// setCount sets a count that a page has just read. A read of the count that started before is dropped.
+function setCount(key, value) {
+  countSeq[key] = (countSeq[key] || 0) + 1;
+  counts[key] = value;
+  drawNav();
+}
 
 function drawNav() {
   const item = (page, text, ic) => h('li', {}, h('a', { href: '#/' + page, 'data-page': page }, icon(ic), text,
@@ -247,12 +304,16 @@ function read() {
 // loadCounts reads the lists for the numbers in the navigation. A failure shows in the number.
 async function loadCounts() {
   const get = async (key, path, count) => {
+    const mine = countSeq[key] = (countSeq[key] || 0) + 1;
+    let value;
     try {
-      counts[key] = count(await api('GET', path));
+      value = count(await api('GET', path));
     } catch (e) {
-      counts[key] = '!';
+      value = '!';
       $('.side').title = e.message;
     }
+    if (countSeq[key] !== mine) return;
+    counts[key] = value;
     drawNav();
   };
   await Promise.all([
@@ -279,8 +340,7 @@ const GROUP_ORDER = ['needs', 'moving', 'parked', 'up', 'off'];
 
 async function machinesPage(_, params) {
   const rows = await api('GET', 'instances');
-  counts.machines = rows.length;
-  drawNav();
+  setCount('machines', rows.length);
   if (!rows.length) {
     const node = h('div', {}, h('div', { class: 'head' }, h('h1', { tabindex: -1 }, 'Machines')), h('p', { class: 'none' }, 'No machines'));
     return { title: 'Machines', crumbs: [['Machines']], node };
@@ -311,9 +371,7 @@ async function machinesPage(_, params) {
     history.replaceState(null, '', '#/machines' + (p.size ? '?' + p : ''));
   };
 
-  const doAll = async verb => {
-    if (await act(verb, [...chosen])) route();
-  };
+  const doAll = verb => actThenRoute(verb, [...chosen].map(id => rows.find(m => m.INSTANCE_ID === id)));
 
   const drawTools = () => {
     const find = h('input', { id: 'q', type: 'search', 'aria-label': 'Find a machine by name, id, definition or state', placeholder: 'Find by name, id or definition', value: view.q,
@@ -323,7 +381,7 @@ async function machinesPage(_, params) {
     const pending = h('input', { type: 'checkbox', id: 'pending', checked: view.pending, onchange: e => { view.pending = e.target.checked; keep(); draw(false); } });
     if (chosen.size) {
       tools.replaceChildren(h('b', {}, plural(chosen.size, 'machine') + ' selected'),
-        h('div', { class: 'btns' }, ['hold', 'local', 'reboot', 'install'].map(v => h('button', { class: v === 'install' ? 'btn sm bad' : 'btn sm', type: 'button', onclick: () => doAll(v) }, VERBS[v].title)),
+        h('div', { class: 'btns' }, ['hold', 'local', 'reboot', 'install'].map(v => actionButton({ class: v === 'install' ? 'btn sm bad' : 'btn sm', onclick: () => doAll(v) }, VERBS[v].title)),
           h('button', { class: 'btn sm bare', type: 'button', onclick: () => { chosen.clear(); draw(); all.focus(); } }, 'Clear the selection')));
     } else {
       tools.replaceChildren(h('div', { class: 'find' }, icon('search'), find), h('label', {}, h('span', { class: 'sr' }, 'Definition'), def),
@@ -333,8 +391,11 @@ async function machinesPage(_, params) {
 
   // draw fills the table. With full it also draws the tools again, which a keystroke in the find box must not do.
   const draw = (full = true) => {
-    if (full) drawTools();
     const list = shown();
+    // A machine that the filter hides is not chosen any more.
+    const hidden = [...chosen].filter(id => !list.some(m => m.INSTANCE_ID === id));
+    hidden.forEach(id => chosen.delete(id));
+    if (full || hidden.length) drawTools();
     for (const chip of chips.children) chip.setAttribute('aria-pressed', String(view.state === chip.value));
     if ($('#count')) $('#count').textContent = list.length === rows.length ? '' : `${list.length} of ${rows.length} shown`;
     tbody.replaceChildren(...list.map(m => h('tr', {},
@@ -345,7 +406,7 @@ async function machinesPage(_, params) {
       h('td', { 'data-l': 'Definition' }, m.DEFINITION ? link('#/definitions/' + m.DEFINITION, m.DEFINITION) : faint('not known')),
       h('td', { 'data-l': 'Pending file' }, filePills(m)),
       h('td', { 'data-l': 'Last seen' }, m.SSM_LAST_PING ? agoText(m.SSM_LAST_PING) : faint(m.SSM || 'not read')),
-      h('td', { class: 'c-act' }, m.EC2_STATE === 'gone' ? h('button', { class: 'btn sm', type: 'button', onclick: async () => { if (await act('forget', [m.INSTANCE_ID])) route(); } }, 'Forget')
+      h('td', { class: 'c-act' }, m.EC2_STATE === 'gone' ? actionButton({ class: 'btn sm', onclick: () => actThenRoute('forget', [m]) }, 'Forget')
         : link('#/machines/' + m.INSTANCE_ID, 'Open', 'btn sm')))));
     if (!list.length) tbody.replaceChildren(h('tr', {}, h('td', { colSpan: 7, class: 'none' }, 'No machine matches.')));
     updateSelection(list);
@@ -386,7 +447,20 @@ async function machinesPage(_, params) {
 
 /* ---------- Machine ---------- */
 let watching = null;
-const atWork = m => m.NOW === 'stage 0 runs' || m.NOW === 'has not reached stage 0 yet';
+const moving = m => m.NOW === 'stage 0 runs' || stateOf(m).label === 'Moving';
+
+// actThenRoute does an action on machines of a list, and reads the page again. An answer that comes after the
+// operator has gone to another page does nothing there.
+function actThenRoute(verb, machines, to) {
+  return exclusive(async () => {
+    const mine = generation;
+    const r = await act(verb, machines.map(m => m.INSTANCE_ID), machines.map(label));
+    if (r?.done && mine === generation) {
+      if (to) location.hash = to;
+      else route();
+    }
+  });
+}
 
 function stopWatch() {
   if (watching) clearInterval(watching.timer);
@@ -394,11 +468,10 @@ function stopWatch() {
 }
 
 // startWatch reads the machine again every 3 seconds, until it has settled or 5 minutes are over. It has
-// settled when its stage 0 is not at work, its SSM agent has answered since the action, and its report has
-// stayed the same for 2 reads.
-function startWatch(m) {
+// settled when it is not Moving, and its report has stayed the same for 2 reads.
+function startWatch(page, m) {
   stopWatch();
-  const w = { id: m.INSTANCE_ID, ping: m.SSM_LAST_PING, key: m.NOW + m.NOW_SINCE, same: 0, until: Date.now() + 5 * 60 * 1000, state: 'reading' };
+  const w = { id: m.INSTANCE_ID, key: m.NOW + m.NOW_SINCE, same: 0, until: Date.now() + 5 * 60 * 1000, state: 'reading' };
   const id = w.id;
   w.timer = setInterval(async () => {
     try {
@@ -409,14 +482,14 @@ function startWatch(m) {
       const key = m.NOW + m.NOW_SINCE;
       w.same = key === w.key ? w.same + 1 : 0;
       w.key = key;
-      if (!atWork(m) && m.SSM_LAST_PING !== w.ping && w.same >= 2) {
+      if (stateOf(m).group !== 'moving' && w.same >= 2) {
         stopWatch();
         state = null;
       } else if (Date.now() > w.until) {
         stopWatch();
         state = 'gave up';
       }
-      paintMachine(m, state);
+      paintMachine(page, m, state);
     } catch (e) {
       if (watching !== w) return;
       stopWatch();
@@ -426,9 +499,6 @@ function startWatch(m) {
   watching = w;
   return w;
 }
-
-let machineForm = null;
-let machineTop = null;
 
 const WHAT = {
   hold: 'Stage 0 stays in memory with SSM and touches no disk. It wins over the others.',
@@ -445,29 +515,43 @@ async function machinePage(id) {
   } catch (e) {
     if (!(e instanceof ApiError) || !e.message.startsWith('EC2 does not know')) throw e;
     return { title: id, crumbs: [['Machines', '#/machines'], [id]], node: h('div', {}, h('h1', {}, id), errorNote(e),
-      h('p', {}, h('button', { class: 'btn', type: 'button', onclick: async () => { if (await act('forget', [id])) location.hash = '#/machines'; } }, 'Forget it'))) };
+      h('p', {}, actionButton({ class: 'btn', onclick: () => actThenRoute('forget', [{ INSTANCE_ID: id }], '#/machines') }, 'Forget it'))) };
   }
-  machineForm = valuesForm(m, (await api('GET', 'definitions')));
-  const node = h('div', { id: 'machine' });
-  return { title: label(m), crumbs: [['Machines', '#/machines'], [label(m)]], node, after: () => {
-    machineTop = node;
-    paintMachine(m, m.NOW === 'stage 0 runs' ? startWatch(m).state : null);
+  // The node and the form belong to this page alone.
+  const page = { node: h('div', { id: 'machine' }), form: valuesForm(m, await api('GET', 'definitions')) };
+  return { title: label(m), crumbs: [['Machines', '#/machines'], [label(m)]], node: page.node, after: () => {
+    paintMachine(page, m, moving(m) ? startWatch(page, m).state : null);
   } };
 }
 
-async function actThenWatch(verb, m) {
-  const r = await act(verb, [m.INSTANCE_ID], label(m), m.EC2_STATE === 'running');
-  if (!r) return;
-  const fresh = await api('GET', 'instances/' + m.INSTANCE_ID);
-  read();
-  paintMachine(fresh, r.done && (r.reboot || fresh.NOW === 'stage 0 runs') ? startWatch(m).state : null);
+// actThenWatch does an action on the machine and reads it again. An answer that comes after the operator has gone to
+// another page draws nothing there and starts no watch.
+function actThenWatch(page, verb, m) {
+  return exclusive(async () => {
+    const mine = generation;
+    const r = await act(verb, [m.INSTANCE_ID], [label(m)], m.EC2_STATE === 'running');
+    if (!r || mine !== generation) return;
+    let fresh;
+    try {
+      fresh = await api('GET', 'instances/' + m.INSTANCE_ID);
+    } catch (e) {
+      if (mine !== generation) return;
+      stale = true;
+      page.node.prepend(note('warn', 'warn', h('span', { class: 'lines' }, (r.done ? 'The action was done, but reading the machine again failed: ' : 'Reading the machine again failed: ') + e.message + '\nThis page is old.\n'),
+        h('button', { class: 'btn sm', type: 'button', onclick: () => route() }, 'Read it again')));
+      return;
+    }
+    if (mine !== generation) return;
+    read();
+    paintMachine(page, fresh, r.done && (r.reboot || fresh.NOW === 'stage 0 runs') ? startWatch(page, fresh).state : null);
+  });
 }
 
-function paintMachine(m, watchState) {
+function paintMachine(page, m, watchState) {
   const files = filesOf(m);
   const id = m.INSTANCE_ID;
   const problems = problemsOf(m);
-  const button = (verb, text, cls = '', disabled = false) => h('button', { class: 'btn ' + cls, type: 'button', disabled, onclick: () => actThenWatch(verb, m) }, text);
+  const button = (verb, text, cls = '', disabled = false) => actionButton({ class: 'btn ' + cls, disabled, onclick: () => actThenWatch(page, verb, m) }, text);
   const running = m.EC2_STATE === 'running';
   const banner = watchState === 'reading' ? note('info', 'clock', 'Reading again every 3 seconds, until the machine has settled. It stops after 5 minutes.')
     : watchState === 'gave up' ? note('warn', 'warn', 'The machine did not settle in 5 minutes, so the UI stopped reading it. ',
@@ -501,9 +585,9 @@ function paintMachine(m, watchState) {
         action(files.hold ? 'clear-hold' : 'hold'),
         action(files.local ? 'clear-local' : 'local'),
         action('reboot', !running),
-        files.install ? action('clear-install') : button('install', 'Install', 'bad', !running || !!files.local))),
+        files.install ? action('clear-install') : null,
+        button('install', 'Install', 'bad'))),
     banner,
-    files.local ? note('info', 'info', 'Install is off while ', code('local'), ' is set.') : null,
     problems.map(p => note('bad', 'error', h('span', { class: 'lines' }, p))),
     m.WARNING ? note('warn', 'warn', h('span', { class: 'lines' }, m.WARNING)) : null,
   ];
@@ -520,14 +604,14 @@ function paintMachine(m, watchState) {
           factRow('Group tag', m.GROUP_ID ? code('ec2-install-boot-group-id = ' + m.GROUP_ID) : 'none, so it uses default', 'EC2')))),
     h('section', { class: 'sec', id: 's-next' }, h('h2', {}, 'Next boot'), h('p', {}, m.NEXT_BOOT)),
     h('section', { class: 'sec', id: 's-values' }, h('h2', {}, 'Values'),
-      h('p', {}, 'The machine looks up each key on its own. The first file that has the key gives it.'), values, machineForm),
+      h('p', {}, 'The machine looks up each key on its own. The first file that has the key gives it.'), values, page.form),
     h('section', { class: 'sec', id: 's-files' }, h('h2', {}, 'Files in S3'),
       h('p', {}, code(`instances/${id}/`), ' The order is always hold, local, install.'),
       h('table', { class: 'tbl' }, h('caption', { class: 'sr' }, 'Control files of ' + label(m)),
         h('thead', {}, h('tr', {}, ['File', 'Now', 'What it does'].map(t => h('th', { scope: 'col' }, t)), h('td'))), h('tbody', {}, FILES.map(fileRow)))),
   ];
   const menu = sectionMenu([['s-now', 'Now'], ['s-next', 'Next boot'], ['s-values', 'Values'], ['s-files', 'Files in S3']]);
-  machineTop.replaceChildren(...[top, h('div', { class: 'detail' }, menu, h('div', {}, sections))].flat(Infinity).filter(Boolean));
+  page.node.replaceChildren(...[top, h('div', { class: 'detail' }, menu, h('div', {}, sections))].flat(Infinity).filter(Boolean));
 }
 
 // Stage 0 puts the reason just before its closing line on a failed boot.
@@ -570,10 +654,11 @@ function valuesForm(m, definitions) {
     for (const k of keys) if (inputs[k].value.trim() !== first[k]) changed[k] = inputs[k].value.trim();
     if (def.value) changed.DEFINITION = def.value === '-' ? '' : def.value;
     if (!Object.keys(changed).length) return result.replaceChildren(note('info', 'info', 'Nothing changed.'));
+    const mine = generation;
     try {
       const r = await api('PUT', 'instances', { ids: [m.INSTANCE_ID], keys: changed });
       toast(r.output);
-      route();
+      if (mine === generation) route();
     } catch (e) {
       if (!(e instanceof ApiError)) throw e;
       result.replaceChildren(errorNote(e));
@@ -593,8 +678,7 @@ const shortImage = image => (image || '').replace(/^docker\.io\//, '');
 async function definitionsPage() {
   const [names, rows] = await Promise.all([api('GET', 'definitions'), api('GET', 'instances')]);
   const docs = await Promise.all(names.map(n => api('GET', 'definitions/' + n)));
-  counts.definitions = names.length;
-  drawNav();
+  setCount('definitions', names.length);
   const card = (name, doc) => {
     const users = rows.filter(m => m.DEFINITION === name);
     const scripts = k => (doc[k + '_ORDER'] || '').split(',').filter(Boolean);
@@ -617,7 +701,7 @@ async function definitionsPage() {
 }
 
 // definitionForm is the form of a definition: the two images, the transition and the two lists of scripts.
-// It gives the node and the keys as they stand. A key that is empty is removed.
+// It gives the node and the keys that the operator changed. A changed key that is empty is removed.
 function definitionForm(doc, file, scripts) {
   const mine = k => (doc && doc[k + '_FROM'] === file ? doc[k] : '');
   const inherited = k => (doc && doc[k] && doc[k + '_FROM'] !== file ? `${doc[k]} (from ${doc[k + '_FROM']})` : 'not set');
@@ -630,6 +714,7 @@ function definitionForm(doc, file, scripts) {
     h('span', {}, v || 'Not set', h('span', { class: 'sub' },
       { '': 'The machine uses what default says, and switchroot when nothing does.', switchroot: 'Stage 2 runs on the kernel of stage 1.', kexec: 'Stage 1 starts the kernel of stage 2.' }[v]))));
   const picks = {};
+  const start = { STAGE1_IMAGE: mine('STAGE1_IMAGE'), STAGE2_IMAGE: mine('STAGE2_IMAGE'), TRANSITION: mine('TRANSITION') };
   const picker = (k, title) => {
     const named = mine(k).split(',').filter(Boolean);
     const all = [...new Set([...scripts, ...named])].sort();
@@ -640,6 +725,7 @@ function definitionForm(doc, file, scripts) {
       boxes.forEach((b, i) => { badges[i].textContent = b.checked ? 'runs ' + ++n : ''; badges[i].hidden = !b.checked; });
     };
     picks[k] = boxes;
+    start[k] = boxes.filter(b => b.checked).map(b => b.value).join(',');
     number();
     return h('div', { class: 'field' }, h('div', { class: 'lab' }, title),
       all.length ? h('div', { class: 'picks', role: 'group', 'aria-label': title }, all.map((s, i) => h('label', {}, boxes[i], h('span', { class: 'mono' }, s),
@@ -659,23 +745,38 @@ function definitionForm(doc, file, scripts) {
     for (const k of ['STAGE1_IMAGE', 'STAGE2_IMAGE']) out[k] = text[k].value.trim();
     out.TRANSITION = $('input[name=TRANSITION]:checked', node).value;
     for (const k of ['STAGE0_SCRIPTS', 'STAGE2_SCRIPTS']) out[k] = picks[k].filter(b => b.checked).map(b => b.value).join(',');
-    return out;
+    return Object.fromEntries(Object.entries(out).filter(([k, v]) => v !== start[k]));
   };
   return { node, keys };
 }
 
 async function definitionPage(name) {
-  const [doc, scripts, rows] = await Promise.all([api('GET', 'definitions/' + name), api('GET', 'scripts'), api('GET', 'instances')]);
+  const [first, scripts, rows] = await Promise.all([api('GET', 'definitions/' + name), api('GET', 'scripts'), api('GET', 'instances')]);
   const users = rows.filter(m => m.DEFINITION === name);
   const file = `definitions/${name}/definition.env`;
-  const form = definitionForm(doc, file, scripts);
+  let doc;
+  let form;
+  const notes = h('div');
   const result = h('div');
+  const formBox = h('form', { onsubmit: e => { e.preventDefault(); save(); } });
+  // draw shows a document that was read, with its version: the notes, the form and the placeholders come from it.
+  const draw = fresh => {
+    doc = fresh;
+    form = definitionForm(doc, file, scripts);
+    notes.replaceChildren(...problemsOf(doc).map(p => note('bad', 'error', h('span', { class: 'lines' }, p))), ...(doc.WARNING ? [note('warn', 'warn', h('span', { class: 'lines' }, doc.WARNING))] : []));
+    formBox.replaceChildren(form.node,
+      h('div', { class: 'save' }, h('span', { class: 'soft' }, 'The file is written over the version that you read.'), h('button', { class: 'btn pri', type: 'submit' }, 'Save the definition')), result);
+  };
   const save = async () => {
+    const keys = form.keys();
+    if (!Object.keys(keys).length) return result.replaceChildren(note('info', 'info', 'Nothing changed.'));
+    form.node.inert = true;
     try {
-      const r = await api('PUT', 'definitions/' + name, { keys: form.keys() }, { 'If-Match': doc.ETAG });
-      doc.ETAG = (await api('GET', 'definitions/' + name)).ETAG;
+      const r = await api('PUT', 'definitions/' + name, { keys }, { 'If-Match': doc.ETAG });
+      draw(await api('GET', 'definitions/' + name));
       result.replaceChildren(note('ok', 'check', h('span', { class: 'lines' }, r.output)));
     } catch (e) {
+      form.node.inert = false;
       if (!(e instanceof ApiError)) throw e;
       result.replaceChildren(e.status === 412
         ? note('bad', 'error', h('span', { class: 'lines' }, 'Somebody changed this definition while you had it open. Nothing was written. ' + e.message + '\n'),
@@ -687,21 +788,19 @@ async function definitionPage(name) {
     toast((await api('DELETE', 'definitions/' + name)).output);
     location.hash = '#/definitions';
   });
+  draw(first);
   const node = h('div', {},
     h('div', { class: 'head' }, h('div', {}, h('h1', { tabindex: -1 }, name), h('div', { class: 'meta' }, h('span', {}, plural(users.length, 'machine') + ' use it'), code(file)))),
-    problemsOf(doc).map(p => note('bad', 'error', h('span', { class: 'lines' }, p))),
-    doc.WARNING ? note('warn', 'warn', h('span', { class: 'lines' }, doc.WARNING)) : null,
+    notes,
     h('div', { class: 'detail' }, sectionMenu([['s-images', 'Images'], ['s-transition', 'Transition'], ['s-scripts', 'Scripts'], ['s-machines', 'Machines that use it'], ['s-delete', 'Delete']]), h('div', {},
-    h('form', { onsubmit: e => { e.preventDefault(); save(); } }, form.node,
-      h('div', { class: 'save' }, h('span', { class: 'soft' }, 'The file is written over the version that you read.'), h('button', { class: 'btn pri', type: 'submit' }, 'Save the definition')), result),
+    formBox,
     h('section', { class: 'sec', id: 's-machines' }, h('h2', {}, 'Machines that use it'),
       users.length ? h('table', { class: 'tbl' }, h('caption', { class: 'sr' }, 'Machines that use ' + name),
         h('thead', {}, h('tr', {}, ['Machine', 'State', 'Pending file'].map(t => h('th', { scope: 'col' }, t)))),
         h('tbody', {}, users.map(m => h('tr', {}, h('td', { 'data-l': 'Machine' }, link('#/machines/' + m.INSTANCE_ID, label(m), 'name')), h('td', { 'data-l': 'State' }, pill(m)),
           h('td', { 'data-l': 'Pending file' }, filePills(m)))))) : h('p', {}, 'No machine uses this definition.')),
     h('section', { class: 'sec', id: 's-delete' }, h('h2', {}, 'Delete'),
-      h('p', {}, users.length ? `${plural(users.length, 'machine uses', 'machines use')} this definition, so it cannot be deleted. Give them another one first.` : 'No machine uses this definition.'),
-      h('div', { class: 'btns' }, h('button', { class: 'btn bad', type: 'button', disabled: users.length > 0, onclick: del }, 'Delete ' + name))))));
+      h('div', { class: 'btns' }, h('button', { class: 'btn bad', type: 'button', onclick: del }, 'Delete ' + name))))));
   return { title: name, crumbs: [['Definitions', '#/definitions'], [name]], node };
 }
 
@@ -711,9 +810,8 @@ async function newDefinitionPage() {
   const nameInput = h('input', { id: 'dn', required: true, pattern: '[A-Za-z0-9][A-Za-z0-9._\\-]*', autocomplete: 'off' });
   const result = h('div');
   const create = async () => {
-    const keys = Object.fromEntries(Object.entries(form.keys()).filter(([, v]) => v));
     try {
-      const r = await api('POST', 'definitions/' + nameInput.value.trim(), { keys });
+      const r = await api('POST', 'definitions/' + nameInput.value.trim(), { keys: form.keys() });
       toast(r.output);
       location.hash = '#/definitions/' + nameInput.value.trim();
     } catch (e) {
@@ -737,8 +835,7 @@ const namedBy = u => u.replace(/^(?:definitions|instances)\/([^/]+)\/definition\
 async function scriptsPage() {
   const names = await api('GET', 'scripts');
   const used = await Promise.all(names.map(n => api('GET', 'scripts/' + n)));
-  counts.scripts = names.length;
-  drawNav();
+  setCount('scripts', names.length);
   const node = h('div', {}, h('div', { class: 'head' }, h('div', {}, h('h1', { tabindex: -1 }, 'Scripts'),
     h('p', {}, 'Scripts in ', code('scripts/'), ' run as root. Stage 0 runs the ones that STAGE0_SCRIPTS names, in place of its built-in steps. Stage 2 gets the ones that STAGE2_SCRIPTS names.')),
   h('div', { class: 'btns' }, link('#/new-script', 'Upload a script', 'btn pri'))),
@@ -777,9 +874,13 @@ async function scriptPage(name) {
   const result = h('div');
   const save = async () => {
     try {
-      const r = await putScript(name, editor.area.value, s.etag);
+      const sent = editor.area.value;
+      const r = await putScript(name, sent, s.etag);
       if (!r) return;
-      s.etag = (await api('GET', 'scripts/' + name)).etag;
+      // The version and the text come together. A text that was edited since the save stays.
+      const fresh = await api('GET', 'scripts/' + name);
+      s.etag = fresh.etag;
+      if (editor.area.value === sent) editor.area.value = fresh.body;
       result.replaceChildren(note('ok', 'check', h('span', { class: 'lines' }, r.output)));
     } catch (e) {
       if (!(e instanceof ApiError)) throw e;
@@ -831,8 +932,7 @@ async function newScriptPage() {
 /* ---------- Check ---------- */
 async function checkPage() {
   const r = await api('GET', 'check');
-  counts.check = r.FINDINGS.length;
-  drawNav();
+  setCount('check', r.FINDINGS.length);
   const errors = r.FINDINGS.filter(f => f.LEVEL === 'ERROR').length;
   const node = h('div', {}, h('div', { class: 'head' }, h('div', {}, h('h1', { tabindex: -1 }, 'Bucket check'),
     h('p', {}, `${plural(errors, 'error')}, ${plural(r.FINDINGS.length - errors, 'warning')}. Checked ${plural(r.INSTANCES ?? 0, 'machine')} just now.`)),
@@ -857,6 +957,8 @@ let generation = 0;
 
 async function route() {
   stopWatch();
+  stale = false;
+  lockActions();
   const mine = ++generation;
   const [path, query] = (location.hash.replace(/^#\/?/, '') || 'machines').split('?');
   const [page, name] = path.split('/').map(decodeURIComponent);

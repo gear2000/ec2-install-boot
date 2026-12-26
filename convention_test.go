@@ -3,9 +3,14 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"log"
 	"maps"
+	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -151,4 +156,21 @@ func TestSelfShowIsFrozen(t *testing.T) {
 			t.Errorf("want one line for each key: %q", r)
 		}
 	}
+}
+
+// The UI reads many files at once, and all of them may warn.
+func TestWarnOnceAtTheSameTime(t *testing.T) {
+	log.SetOutput(io.Discard)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	var wg sync.WaitGroup
+	for i := range 64 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range 200 {
+				warnOnce(fmt.Sprintf("test warning %d %d", i, j))
+			}
+		}()
+	}
+	wg.Wait()
 }

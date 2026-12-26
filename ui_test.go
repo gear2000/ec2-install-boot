@@ -210,6 +210,9 @@ func TestUIRefusals(t *testing.T) {
 	u.ok("instance clear-hold i-1")
 	u.needsYes("/api/instances/install", `{"ids":["i-1","i-2"]}`, "this is for 2 instances", "INSTANCE_ID")
 	u.needsYes("/api/instances/reboot", `{"ids":["i-1","i-2"]}`, "this is for 2 instances")
+	// The command that is suggested has the flags of the request: --reboot where the command takes it.
+	u.needsYes("/api/instances/install", `{"ids":["i-1","i-2"],"reboot":true}`, "instance install i-1 i-2 --reboot --yes")
+	u.needsYes("/api/instances/reboot", `{"ids":["i-1","i-2"],"reboot":true}`, "instance reboot i-1 i-2 --yes")
 	// hold writes first, and only the reboot waits for yes.
 	r := u.want(u.call("POST", "/api/instances/hold", `{"ids":["i-1","i-2"],"reboot":true}`), http.StatusConflict, "it would reboot 2 instances")
 	if r.json()["need_yes"] != true {
@@ -289,6 +292,16 @@ func TestUIBadRequests(t *testing.T) {
 	u.want(u.call("POST", "/api/instances/dance", `{"ids":["i-1"]}`), 400, "unknown action")
 	u.want(u.call("PUT", "/api/instances", `{"ids":["i-1"],"keys":{}}`), 400, "keys is required")
 	u.want(u.call("PUT", "/api/instances", `{"ids":["i-1"],"keys":{"TRANSITION":"fly"}}`), 400, "TRANSITION")
+	// A key that no command knows is refused, and nothing is written.
+	before := u.bucket()
+	u.want(u.call("PUT", "/api/instances", `{"ids":["i-1"],"keys":{"STAGE0_SCRIPT":"x.sh"}}`), 400, "STAGE0_SCRIPT", "is not a key of this file")
+	u.want(u.call("POST", "/api/definitions/new", `{"keys":{"STAGE0_SCRIPT":"x.sh"}}`), 400, "STAGE0_SCRIPT", "is not a key of this file")
+	u.want(u.call("POST", "/api/definitions/new", `{"keys":{"DEFINITION":"default"}}`), 400, "DEFINITION", "is not a key of this file")
+	etag, _ := u.want(u.call("GET", "/api/definitions/default", ""), 200).json()["ETAG"].(string)
+	u.want(u.call("PUT", "/api/definitions/default", `{"keys":{"DEFINITION":"default"}}`, "If-Match", etag), 400, "DEFINITION", "is not a key of this file")
+	if !maps.Equal(before, u.bucket()) {
+		t.Error("a request with an unknown key wrote")
+	}
 	u.want(u.call("POST", "/api/definitions/-x", `{"keys":{"TRANSITION":"kexec"}}`), 400, "not a valid definition name")
 	u.want(u.call("POST", "/api/definitions/new", `{"keys":{}}`), 400, "keys is required")
 	u.want(u.call("POST", "/api/definitions/default", `{"keys":{"TRANSITION":"kexec"}}`), 400, "exists")

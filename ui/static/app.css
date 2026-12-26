@@ -232,6 +232,7 @@ dialog::backdrop { background: var(--shade); }
 dialog form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; padding: 20px 22px; }
 dialog h2 { font-size: 18px; }
 dialog h3 { margin-bottom: 6px; }
+dialog .who { margin-left: 20px; }
 dialog .foot { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; padding-top: 14px; border-top: 1px solid var(--line); }
 .pop { position: fixed; inset: 50px 28px auto auto; width: min(330px, calc(100vw - 28px)); margin: 0; padding: 14px 16px; border: 1px solid var(--edge); border-radius: 10px; background: var(--panel); color: var(--ink); box-shadow: 0 12px 32px var(--shade); }
 .pop dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 14px; font-size: 13px; }

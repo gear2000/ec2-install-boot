@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/aws/smithy-go"
@@ -159,6 +160,22 @@ var instanceVerbs = map[string]func(context.Context, *call) error{
 	"forget":        instanceForget,
 }
 
+// takesReboot are the actions whose command has the flag --reboot.
+var takesReboot = map[string]bool{"install": true, "clear-install": true, "hold": true, "clear-hold": true, "local": true, "clear-local": true}
+
+// validKeys refuses a key that the commands do not know. DEFINITION is only for an instance.
+func validKeys(given map[string]string, instance bool) error {
+	if len(given) == 0 {
+		return errors.New("keys is required")
+	}
+	for k := range given {
+		if !slices.Contains(keys, k) || (k == "DEFINITION" && !instance) {
+			return fmt.Errorf("%q is not a key of this file", k)
+		}
+	}
+	return nil
+}
+
 func runInstanceVerb(ctx context.Context, a *account, verb string, body instanceBody) (string, error) {
 	fn, ok := instanceVerbs[verb]
 	if !ok {
@@ -172,6 +189,9 @@ func runInstanceVerb(ctx context.Context, a *account, verb string, body instance
 		c.reboot = body.Reboot
 		c.yes = body.Yes
 		c.typed = fmt.Sprintf("ec2-install-boot instance %s %s", verb, strings.Join(body.IDs, " "))
+		if body.Reboot && takesReboot[verb] {
+			c.typed += " --reboot"
+		}
 	})
 }
 
@@ -184,8 +204,8 @@ func runInstanceSet(ctx context.Context, a *account, body instanceSetBody) (stri
 	if err := validIDs(body.IDs); err != nil {
 		return "", err
 	}
-	if len(body.Keys) == 0 {
-		return "", errors.New("keys is required")
+	if err := validKeys(body.Keys, true); err != nil {
+		return "", err
 	}
 	return commandRun(ctx, a, instanceSet, func(c *call) {
 		c.args = body.IDs
@@ -202,8 +222,8 @@ func runDefinitionWrite(ctx context.Context, a *account, fn func(context.Context
 	if err := validDefinition(name); err != nil {
 		return "", err
 	}
-	if len(body.Keys) == 0 {
-		return "", errors.New("keys is required")
+	if err := validKeys(body.Keys, false); err != nil {
+		return "", err
 	}
 	return commandRun(ctx, a, fn, func(c *call) {
 		c.args = []string{name}
