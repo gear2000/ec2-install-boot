@@ -69,12 +69,15 @@ Precedence, always: `hold`, `local`, `install`.
 `definition.env` is text. Nothing runs it:
 
 ```
-STAGE1_IMAGE=docker.io/config0/ec2-boot-image-rocky:10-stage1    OCI image of the stage 1 kernel and initramfs
-STAGE2_IMAGE=docker.io/config0/ec2-boot-image-rocky:10           OCI image of the full OS for disk 1
-TRANSITION=switchroot                                            the default. kexec for a stage 2 whose
-                                                                 kernel differs from that of stage 1
-STAGE0_SCRIPTS=10-prepare-data-disk.sh,50-install.sh             optional: scripts/<name> objects, separated by commas,
-STAGE2_SCRIPTS=10-hostname.sh,20-join-cluster.sh                 with no spaces. See "Scripts"
+# OCI image of the stage 1 kernel and initramfs
+STAGE1_IMAGE=docker.io/config0/ec2-boot-image-rocky:10-stage1
+# OCI image of the full OS for disk 1
+STAGE2_IMAGE=docker.io/config0/ec2-boot-image-rocky:10-stage2
+# the default. kexec for a stage 2 whose kernel differs from that of stage 1
+TRANSITION=switchroot
+# optional: scripts/<name> objects, separated by commas, with no spaces. See "Scripts"
+STAGE0_SCRIPTS=10-prepare-data-disk.sh,50-install.sh
+STAGE2_SCRIPTS=10-hostname.sh,20-join-cluster.sh
 ```
 
 Each key is looked up on its own, in this order. The first file that has the key gives it. That holds for a list of
@@ -165,8 +168,7 @@ work of the stage 2 image. This is the contract of every stage 2 image:
 
 - [ec2-boot-image-ubuntu](https://github.com/gear2000/ec2-boot-image-ubuntu) and
   [ec2-boot-image-rocky](https://github.com/gear2000/ec2-boot-image-rocky) do it with `stage2-scripts.service`. An image
-  built `FROM` them has it too. An image from elsewhere, or an older tag of ours without that unit, must carry the same, or
-  `STAGE2_SCRIPTS` does nothing on it.
+  built `FROM` them has it too. An image from elsewhere must carry the same, or `STAGE2_SCRIPTS` does nothing on it.
 - That unit also waits for the mount of `/data` (`After=data.mount`), and another image should do the same. The mount is
   `nofail`, so the boot does not wait for it. A script that comes first writes to disk 1, and the next install wipes that.
   When the disk of `/data` is missing, the scripts and `multi-user.target` come 90 seconds later. SSM does not wait.
@@ -258,22 +260,23 @@ image and sends no data leaves the old system on it.
 
 Stage 0 and stage 1 take the time from the Amazon Time Sync Service at `169.254.169.123`.
 
-## Stage 1 images
+## Stage 1 and stage 2 images
 
-The boot image repositories publish a stage 1 beside each of their tags, as `<tag>-stage1`, made from the
-same build, so the pair has the same kernel:
+The boot image repositories publish a stage 1 and a stage 2 tag for every build, as `<tag>-stage1` and
+`<tag>-stage2`, from the same CI run, so the pair has the same kernel. The short tag without a suffix is
+the same image as `<tag>-stage2`. See [Own images](docs/own-images.md) to build your own pair.
 
-| Stage 2 | Stage 1 |
+| Stage 1 | Stage 2 |
 |---|---|
-| `docker.io/config0/ec2-boot-image-ubuntu:latest`, `:<commit>` | `:latest-stage1`, `:<commit>-stage1` |
-| `docker.io/config0/ec2-boot-image-rocky:10`, `:<commit>-10` | `:10-stage1`, `:<commit>-10-stage1` |
-| `docker.io/config0/ec2-boot-image-rocky:9`, `:<commit>-9` | `:9-stage1`, `:<commit>-9-stage1` |
+| `docker.io/config0/ec2-boot-image-ubuntu:latest-stage1`, `:<commit>-stage1`, `:26.04-stage1` | `:latest-stage2`, `:<commit>-stage2`, `:26.04-stage2` |
+| `docker.io/config0/ec2-boot-image-rocky:10-stage1`, `:<commit>-10-stage1` | `:10-stage2`, `:<commit>-10-stage2` |
+| `docker.io/config0/ec2-boot-image-rocky:9-stage1`, `:<commit>-9-stage1` | `:9-stage2`, `:<commit>-9-stage2` |
 
-Use a pair of commit tags in `definition.env`: `latest` moves.
+Use a pair of commit tags in `definition.env`: moving tags such as `latest` and `10` change.
 
 A stage 1 image holds `/stage1-vmlinuz`, `/stage1-initrd.img` and `/stage1.sha256`. The recipe is the target
 `stage1` of this repository's Dockerfile, with the boot image as `STAGE1_BASE`. It removes the SSM agent,
-sudo, the package manager and the unit that runs scripts, and keeps only the kernel modules stage 1 needs (nvme,
+sudo, the package manager (Rocky only: Ubuntu keeps apt and dpkg) and the unit that runs scripts, and keeps only the kernel modules stage 1 needs (nvme,
 ext4, ena, virtio). A stage 2 without modules of its own for that kernel gets a copy of only these.
 
 `STAGE2_IMAGE` must run the scripts in `/etc/ec2-install-boot/stage2.d/`, as "Scripts" says. It must have `/sbin/init` and
@@ -442,7 +445,8 @@ The first machine, and then a group of them:
 ```
 export EC2_INSTALL_BOOT_BUCKET=my-bucket AWS_REGION=eu-west-1
 ec2-install-boot definition create web --stage1-image docker.io/config0/ec2-boot-image-rocky:<commit>-10-stage1 \
-                                       --stage2-image docker.io/config0/ec2-boot-image-rocky:<commit>-10
+                                       --stage2-image docker.io/config0/ec2-boot-image-rocky:<commit>-10-stage2
+ec2-install-boot instance set i-0abc123 --definition web
 ec2-install-boot instance install i-0abc123 --reboot
 ec2-install-boot instance show i-0abc123
 ec2-install-boot instance install $(ec2-install-boot instance list --definition web --ids) --reboot --yes
@@ -489,7 +493,7 @@ Rules for a fleet:
 - The same for `TRANSITION`. It needs no install: a change in a definition acts at the next reboot of every machine that uses it.
 - A change of `STAGE0_SCRIPTS`, or of one of these scripts, acts at the next boot of stage 0. A change of `STAGE2_SCRIPTS`, or of
   one of those, reaches a machine at its next install.
-- Set both images in the same file, from the same build. `check` warns about a mixed pair.
+- Set both images in the same file, from the same build. `check` warns when the two image keys come from different files.
 - Stage 0 reads the files once, when it starts. An image that is set while it installs is not the one it installs: the report has
   the line `installed <image>`. Run `instance install --reboot` again if that is the old one.
 - Install a fleet from a private ECR repository, with commit tags. Docker Hub limits the pulls of one IP address,
@@ -533,7 +537,10 @@ task cli -- instance show i-0abc123   # runs out/ec2-install-boot
 
 ## Make the AMI
 
-No local build is needed. It needs Docker, `task`, AWS credentials and a default VPC:
+Everyone builds the AMI once in their own AWS account. You can run `task ami` on a computer with Docker, `task` and
+AWS credentials, or use the sample in [examples/ami](examples/ami/).
+
+On a computer:
 
 ```
 git clone https://github.com/gear2000/ec2-install-boot && cd ec2-install-boot
@@ -545,7 +552,7 @@ task ami
 another: `DISK=docker.io/config0/ec2-install-boot:<commit>-disk` or the local build `DISK=out/disk.raw`. `NAME`
 (default `ec2-install-boot`) begins the AMI name and is the value of the tag `project`.
 
-The AMI is private, in the account and region of the credentials. Packer starts a `t3.micro` Ubuntu instance
+The AMI is private, in the account and region of the credentials. The region needs a default VPC. Every run makes a new AMI and its snapshot, and they stay until you delete them. Packer starts a `t3.micro` Ubuntu instance
 with SSH open to the public IP of this machine only. It writes `disk.raw` onto a new 2 GB volume, registers the
 snapshot of that volume, and deletes the instance, its key pair and its security group. The AMI is x86_64,
 HVM, with ENA and boot mode `legacy-bios`. Its disks are deleted when the instance terminates:
@@ -554,11 +561,19 @@ HVM, with ENA and boot mode `legacy-bios`. Its disks are deleted when the instan
 - `/dev/sdb`: disk 1, 8 GB gp3, empty.
 
 Stage 0 comes only with the AMI: an install never changes it. For a new stage 0, make a new AMI and launch new machines
-from it. `STAGE0_COMMIT` in `instance show` says which one a machine has. An older stage 0 ignores the keys that it does
-not know, with a warning: it installs without your scripts.
+from it. `STAGE0_COMMIT` in `instance show` says which one a machine has.
 
-Old AMIs and their snapshots stay until you delete them. The GitHub Action does not make the AMI: it has no AWS
-credentials.
+### Sample GitHub Action
+
+Copy [examples/ami](examples/ami/) into your AMI repository (the workflow, `policy.json` and `trust.json`). Then:
+
+1. In IAM, create an OIDC identity provider for `token.actions.githubusercontent.com` with the audience `sts.amazonaws.com`, if you do not have one.
+2. Create a role that trusts your repository with [trust.json](examples/ami/trust.json) (replace `ACCOUNT_ID`, `ORG`, `OWNER_ID`, `REPO` and `REPO_ID`; `gh api repos/ORG/REPO --jq '"\(.owner.id) \(.id)"'` prints both ids).
+3. Attach [policy.json](examples/ami/policy.json) to that role for the EC2 rights Packer needs with `amazon-ebssurrogate`.
+4. Set the repository variable `AWS_ROLE_ARN` to that role.
+5. Run the workflow manually, pick the region, and leave the default ec2-install-boot commit or enter the full commit SHA of a published build.
+
+The rights in `policy.json` were tried with a temporary session limited to exactly that policy, running `task ami` in one region. The sample workflow itself has not run on GitHub. The build workflow of this repository does not make an AMI.
 
 ## Proven and not proven
 
