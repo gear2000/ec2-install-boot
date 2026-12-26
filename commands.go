@@ -60,8 +60,7 @@ func init() {
 		{"instance clear-local", "ID... [--reboot] [--yes]", "", "reboot yes", riskier("local", false), nil},
 		{"instance reboot", "ID... [--yes]", "", "yes", riskier("", false), nil},
 		{"instance forget", "ID...", "Delete the folder of an instance that is gone. It does not terminate anything.", "", instanceForget, nil},
-		{"version", "", "The commit this program was built from.", "", nil,
-			func(_ []string, out io.Writer) error { _, err := fmt.Fprintln(out, version); return err }},
+		{"version", "", "The commit this program was built from.", "", versionCmd, nil},
 
 		{"self show", "", "What S3 says about this instance, for the boot scripts.", "", nil,
 			func(_ []string, out io.Writer) error {
@@ -165,6 +164,7 @@ type call struct {
 	out               io.Writer
 	typed             string // the command line, to repeat it with --yes
 	args              []string
+	listen            string
 	json, yes, reboot bool
 	ids               bool
 	definition        string            // only the instances that use it
@@ -175,6 +175,11 @@ var (
 	validName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 	validID   = regexp.MustCompile(`^i-[0-9a-f]+$`)
 )
+
+func versionCmd(ctx context.Context, c *call) error {
+	_, err := fmt.Fprintln(c.out, version)
+	return err
+}
 
 func flagOf(key string) string { return strings.ToLower(strings.ReplaceAll(key, "_", "-")) }
 
@@ -207,6 +212,10 @@ func dispatch(args []string, out io.Writer) error {
 	bucketName := os.Getenv("EC2_INSTALL_BOOT_BUCKET")
 	if c.run != nil {
 		flags.StringVar(&bucketName, "bucket", bucketName, "")
+	}
+	if c.name == "ui" {
+		o.listen = "127.0.0.1:8484"
+		flags.StringVar(&o.listen, "listen", o.listen, "")
 	}
 	for _, f := range strings.Fields(c.flags) {
 		switch f {

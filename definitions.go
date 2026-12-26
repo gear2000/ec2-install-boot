@@ -287,16 +287,21 @@ func scriptShow(ctx context.Context, c *call) error {
 }
 
 func scriptSet(ctx context.Context, c *call) error {
-	script, key := c.args[0], scriptFile(c.args[0])
 	data, err := os.ReadFile(c.args[1])
 	if err != nil {
 		return err
 	}
+	return scriptUpload(ctx, c, c.args[0], data, c.args[1])
+}
+
+// scriptUpload writes scripts/NAME from data. label is the name in mistakes about empty content or line ends.
+func scriptUpload(ctx context.Context, c *call, script string, data []byte, label string) error {
+	key := scriptFile(script)
 	if len(bytes.TrimSpace(data)) == 0 {
-		return fmt.Errorf("%s is empty", c.args[1])
+		return fmt.Errorf("%s is empty", label)
 	}
 	if first, _, _ := bytes.Cut(data, []byte("\n")); bytes.ContainsRune(first, '\r') {
-		return fmt.Errorf("%s has Windows line ends, so stage 0 could not run it", c.args[1])
+		return fmt.Errorf("%s has Windows line ends, so stage 0 could not run it", label)
 	}
 	old, err := c.read(ctx, key)
 	if err != nil {
@@ -324,6 +329,12 @@ func scriptSet(ctx context.Context, c *call) error {
 	c.say("%s: written to %s. It is named by: %s", script, key, cmp.Or(strings.Join(users, ", "), "no file"))
 	c.say("%s: stage 0 runs this version from its next boot on. Stage 2 gets it only at the next install of a machine", script)
 	return nil
+}
+
+// scriptUploadFromAPI is scriptUpload with a typed line for --yes in refusals.
+func scriptUploadFromAPI(ctx context.Context, c *call, script string, data []byte) error {
+	c.typed = "ec2-install-boot script set " + script + " -"
+	return scriptUpload(ctx, c, script, data, "the body")
 }
 
 func scriptDelete(ctx context.Context, c *call) error {

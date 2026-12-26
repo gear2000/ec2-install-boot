@@ -335,6 +335,12 @@ where the machine is and what its next boot does.
 - No SSM 10 minutes after a reboot: `ec2-install-boot instance hold i-0abc123 --reboot`. If no new report comes 10
   minutes after that either, stage 1 itself does not boot: rebuild the machine from the AMI.
 
+## The UI
+
+The same program from the `cli` image runs the UI: `ec2-install-boot ui`. It listens on `127.0.0.1:8484` and
+uses your AWS credentials for the bucket. There is no login. Inside `docker run` the browser on your machine
+cannot reach it; run the binary on the host or publish the port yourself.
+
 ## The CLI
 
 `ec2-install-boot` writes the files above, and checks them first. It is one static program. Take it out of its image:
@@ -409,6 +415,8 @@ LIST names scripts, with commas and no spaces: 10-disk.sh,50-install.sh. They ru
       Delete the folder of an instance that is gone. It does not terminate anything.
   version
       The commit this program was built from.
+  ui [--listen 127.0.0.1:8484]
+      Serve the UI and the JSON API on localhost.
 
 On the instance, with the bucket from its tags:
 

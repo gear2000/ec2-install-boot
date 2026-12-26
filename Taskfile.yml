@@ -41,6 +41,18 @@ tasks:
     cmds:
       - docker build --progress plain --target unit --output type=cacheonly .
 
+  ui-bin:
+    desc: Write out/ec2-install-boot from the cli build stage
+    cmds:
+      - docker build --build-arg COMMIT={{.COMMIT}} --target boot --output type=local,dest=out .
+
+  ui-demo:
+    desc: Start the UI on 127.0.0.1:8484 against fake AWS with sample machines, definitions and scripts
+    deps: [ui-bin]
+    cmds:
+      - docker run --rm --network host -v "{{.ROOT_DIR}}/out:/out:ro" -v "{{.ROOT_DIR}}:/src:ro" -w /src golang:1.27
+        go run ./test/fake/ui_demo/main.go /out/ec2-install-boot
+
   qemu:
     desc: Boot out/disk.raw in QEMU through the three stages, with a fake of AWS and a registry. CASES picks cases by number, such as "1 11"
     deps: [images]

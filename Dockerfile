@@ -16,6 +16,7 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY *.go ./
+COPY ui/static/ ui/static/
 
 # The README is here for the test that compares its usage block with --help.
 FROM source AS unit-full
