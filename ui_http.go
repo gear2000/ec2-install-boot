@@ -56,7 +56,15 @@ func uiHandler(a *account) (http.Handler, error) {
 	cross.SetDenyHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeAPIStatus(w, http.StatusForbidden, errors.New("a request from another website is refused"))
 	}))
-	return cross.Handler(onlyLocalhost(mux)), nil
+	return noFraming(cross.Handler(onlyLocalhost(mux))), nil
+}
+
+// noFraming keeps another page from showing the UI in a frame.
+func noFraming(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
+		next.ServeHTTP(w, r)
+	})
 }
 
 func onlyLocalhost(next http.Handler) http.Handler {

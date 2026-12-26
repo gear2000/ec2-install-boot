@@ -38,6 +38,7 @@ func newUI(t *testing.T) ui {
 type reply struct {
 	status int
 	body   string
+	header http.Header
 }
 
 func (r reply) json() map[string]any {
@@ -53,7 +54,7 @@ func (u ui) send(req *http.Request) reply {
 	}
 	rec := httptest.NewRecorder()
 	u.handler.ServeHTTP(rec, req)
-	return reply{rec.Code, rec.Body.String()}
+	return reply{rec.Code, rec.Body.String(), rec.Header()}
 }
 
 func (u ui) call(method, path, body string, header ...string) reply {
@@ -113,6 +114,9 @@ func TestUIPages(t *testing.T) {
 	u := newUI(t)
 	for _, name := range []string{"/", "/app.js", "/app.css"} {
 		u.want(u.call("GET", name, ""), http.StatusOK)
+	}
+	if got := u.call("GET", "/", "").header.Get("Content-Security-Policy"); got != "frame-ancestors 'none'" {
+		t.Errorf("Content-Security-Policy is %q", got)
 	}
 }
 
