@@ -165,9 +165,9 @@ const VERBS = {
 
 // act does one action on machines. It asks the API without "yes" first. It resolves when the person
 // and the API are done: {reboot} when the API did it, null when it did not.
-async function act(verb, ids) {
+async function act(verb, ids, name) {
   const v = VERBS[verb];
-  const who = ids.length === 1 ? ids[0] : plural(ids.length, 'machine');
+  const who = name || (ids.length === 1 ? ids[0] : plural(ids.length, 'machine'));
   let reboot = v.reboot;
   if (verb === 'install') {
     const go = await ask({
@@ -178,12 +178,11 @@ async function act(verb, ids) {
     if (!go) return null;
     ({ reboot } = go);
   }
-  return send(verb, ids, reboot, false);
+  return send(verb, ids, reboot, false, who);
 }
 
-async function send(verb, ids, reboot, yes) {
+async function send(verb, ids, reboot, yes, who) {
   const v = VERBS[verb];
-  const who = ids.length === 1 ? ids[0] : plural(ids.length, 'machine');
   try {
     const r = await api('POST', 'instances/' + verb, { ids, reboot, yes });
     toast(r.output);
@@ -192,7 +191,7 @@ async function send(verb, ids, reboot, yes) {
     if (!(e instanceof ApiError)) throw e;
     if (e.status === 409 && e.needYes && !yes) {
       const go = await ask({ title: `${v.title} ${who}?`, parts: sentences(e), ok: v.ok, danger: v.danger });
-      return go ? send(verb, ids, reboot, true) : null;
+      return go ? send(verb, ids, reboot, true, who) : null;
     }
     await ask({ title: `${v.title} ${who}: not done`, parts: sentences(e) });
     return null;
@@ -350,7 +349,7 @@ async function machinesPage(_, params) {
     needs.length ? h('div', { class: 'duo one' }, h('section', { class: 'panel', 'aria-labelledby': 'h-need' },
       h('h2', { id: 'h-need' }, needs.length === 1 ? '1 machine needs you' : needs.length + ' machines need you'),
       h('ul', { class: 'need' }, needs.map(m => h('li', {}, h('div', {}, link('#/machines/' + m.INSTANCE_ID, label(m), 'name'), ' ', h('span', { class: 'soft' }, stateOf(m).label),
-        h('p', { class: 'lines' }, problemsOf(m).join('\n') || m.NOW)), link('#/machines/' + m.INSTANCE_ID, 'Open', 'btn sm')))))) : null,
+        h('p', { class: 'lines' }, problemsOf(m).join('\n') || (m.NOW === 'stage 0 stays' ? 'Stage 0 stays, and no hold is set. Open the machine to read its report.' : m.NOW))), link('#/machines/' + m.INSTANCE_ID, 'Open', 'btn sm')))))) : null,
     tools,
     h('table', { class: 'tbl', id: 'fleet' }, h('caption', { class: 'sr' }, 'Machines of the bucket ' + $('#bucket-name').textContent),
       h('thead', {}, h('tr', {}, h('td', { class: 'c-sel' }, all), ['Machine', 'State', 'Definition', 'Pending file', 'Last seen'].map(t => h('th', { scope: 'col' }, t)), h('td'))), tbody));
@@ -430,7 +429,7 @@ async function machinePage(id) {
 }
 
 async function actThenWatch(verb, m) {
-  const done = await act(verb, [m.INSTANCE_ID]);
+  const done = await act(verb, [m.INSTANCE_ID], label(m));
   if (!done) return;
   const fresh = await api('GET', 'instances/' + m.INSTANCE_ID);
   read();
@@ -504,7 +503,7 @@ function paintMachine(m, watchState) {
       h('p', {}, 'These win over the definition. Leave a field empty to use the value of the definition. Images count at the next install. The file is ', code(own), '.'),
       machineForm),
   ];
-  machineTop.replaceChildren(...top, ...sections);
+  machineTop.replaceChildren(...[top, sections].flat(Infinity).filter(Boolean));
 }
 
 // valuesForm is the form of the values of one machine. It sends the keys that changed, and an empty value removes a key.
@@ -749,7 +748,7 @@ async function scriptPage(name) {
   h('section', { class: 'sec' }, h('h2', {}, 'Named by'),
     s.used_by.length ? h('ul', { class: 'soft', style: 'margin-left:20px' }, s.used_by.map(u => h('li', {}, code(u)))) : h('p', {}, 'No file names this script, so it can be deleted.'),
     s.broken ? note('warn', 'warn', h('span', { class: 'lines' }, 'These files cannot be read, and may name it too: ' + s.broken)) : null),
-  h('form', { onsubmit: e => { e.preventDefault(); save(); } }, h('section', { class: 'sec' }, h('h2', {}, 'Content'), editor.node),
+  h('form', { onsubmit: e => { e.preventDefault(); save(); } }, h('section', { class: 'sec' }, editor.node),
     h('div', { class: 'save' }, h('span', { class: 'soft' }, 'The file is written over the version that you read.'), h('button', { class: 'btn pri', type: 'submit' }, 'Save the script')), result));
   return { title: name, crumbs: [['Scripts', '#/scripts'], [name]], node };
 }

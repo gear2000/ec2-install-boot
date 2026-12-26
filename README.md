@@ -502,6 +502,9 @@ task build   # writes out/vmlinuz, out/initrd.img, out/disk.raw (stage 0 and the
 task test    # runs the unit tests, tries the image of the CLI, then boots disk.raw in QEMU through the
              # three stages, with a fake of the metadata service, S3, EC2 and SSM, and a registry
 task unit    # the unit tests: every command of the CLI against that same fake
+task ui-demo # the UI on 127.0.0.1:8484 against that fake, with sample machines. It needs port 443, for a fake of Docker Hub
+task ui-test # clicks through the UI in Chromium, in Docker, against the demo, and writes pictures to out/ui
+task fmt     # formats the Go files with gofmt
 task qemu CASES="2 11"     # only some of the QEMU cases, by number (see test/boot.sh)
 task stage1 BASE=docker.io/config0/ec2-boot-image-rocky:<commit>-10 TAG=my-stage1   # a stage 1 image
 ```
@@ -511,7 +514,7 @@ Taskfile, and installs the same images as stage 2, pulled from Docker Hub by the
 machines with the CLI, and compares what `instance show` says about the next boot with what the machine does.
 The fake gives the instance and the operator only the rights listed above.
 
-The GitHub Action does both, and on `main` it pushes to Docker Hub:
+The GitHub Action does all of these except `ui-demo`, and on `main` it pushes to Docker Hub:
 
 | Tag | What |
 |---|---|

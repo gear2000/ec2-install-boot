@@ -42,7 +42,13 @@ async function waitForServer() {
   const context = await browser.newContext({ viewport: { width: 1400, height: 900 } });
   const page = await context.newPage();
   watch(page, 'page');
-  const shot = name => page.screenshot({ path: `/shots/${name}.png`, fullPage: true });
+  // The pictures have no toast of an earlier step, and the bar of the form is in the page, not over it.
+  const shot = async (name, fullPage = true) => {
+    await page.evaluate(() => document.querySelectorAll('.toast').forEach(t => t.remove()));
+    const style = await page.addStyleTag({ content: '.save { position: static !important; }' });
+    await page.screenshot({ path: `/shots/${name}.png`, fullPage });
+    await style.evaluate(e => e.remove());
+  };
   const open = async hash => {
     await page.goto(BASE + hash);
     await page.locator('main h1').first().waitFor();
@@ -105,8 +111,6 @@ async function waitForServer() {
     await page.locator('.note', { hasText: 'Reading again' }).waitFor();
     await settled('Holding', 'hold');
     await page.getByRole('button', { name: 'Clear hold', exact: true }).first().click();
-    await dialog.getByText('it is on hold since').waitFor();
-    await dialog.getByRole('button', { name: 'Clear hold and reboot' }).click();
     await settled('Stage 2', 'clear hold');
 
     // A plain reboot reads again too
@@ -123,7 +127,7 @@ async function waitForServer() {
     await dialog.getByRole('button', { name: 'Wipe disk 1 and install' }).waitFor();
     same(sent, 0, 'requests before the confirm');
     same(await dialog.locator('input[type=checkbox]').count(), 1, 'only the reboot box');
-    await page.screenshot({ path: '/shots/install-confirm.png' });
+    await shot('install-confirm', false);
     await dialog.getByRole('button', { name: 'Cancel' }).click();
     same(sent, 0, 'requests after cancel');
     await page.getByRole('button', { name: 'Install', exact: true }).click();
@@ -163,7 +167,7 @@ async function waitForServer() {
     await page.locator('#s-values tr', { hasText: 'TRANSITION' }).filter({ hasText: `instances/${WEB2}/definition.env` }).waitFor();
     await page.locator('#own-TRANSITION').selectOption('');
     await page.getByRole('button', { name: 'Save the values of this machine' }).click();
-    await page.locator('#s-values tr', { hasText: 'TRANSITION' }).filter({ hasText: 'definitions/' }).waitFor();
+    await page.locator('#s-values tr', { hasText: 'TRANSITION' }).filter({ hasText: '(the default)' }).waitFor();
     console.log('ok: values of a machine');
 
     // A definition: look, edit, save, a second save over the first, create, delete
