@@ -337,9 +337,11 @@ where the machine is and what its next boot does.
 
 ## The UI
 
-The same program from the `cli` image runs the UI: `ec2-install-boot ui`. It listens on `127.0.0.1:8484` and
-uses your AWS credentials for the bucket. There is no login. Inside `docker run` the browser on your machine
-cannot reach it; run the binary on the host or publish the port yourself.
+`ec2-install-boot ui --bucket BUCKET` serves a web page and a JSON API for what the commands do. It listens on
+`127.0.0.1:8484` and nowhere else, and uses your AWS credentials for the bucket. There is no login.
+
+A port of `docker run` is not on your loopback address, so the browser cannot reach it there. Take the program out of
+the `cli` image, as shown under The CLI, and run it on your computer.
 
 ## The CLI
 
@@ -416,7 +418,7 @@ LIST names scripts, with commas and no spaces: 10-disk.sh,50-install.sh. They ru
   version
       The commit this program was built from.
   ui [--listen 127.0.0.1:8484]
-      Serve the UI and the JSON API on localhost.
+      Serve the UI and the JSON API on this computer, on a loopback address.
 
 On the instance, with the bucket from its tags:
 

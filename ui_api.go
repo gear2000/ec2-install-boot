@@ -11,85 +11,67 @@ import (
 	"io"
 	"net/http"
 	"strings"
+
+	"github.com/aws/smithy-go"
 )
 
-// apiWrite answers a write with the CLI lines on stdout.
+// apiWrite answers a write with the lines that the CLI prints.
 type apiWrite struct {
 	Output string `json:"output"`
 }
 
-func jsonCommand(ctx context.Context, a *account, fn func(context.Context, *call) error, setup func(*call)) (json.RawMessage, string, error) {
-	var buf bytes.Buffer
-	c := &call{account: a, out: &buf, json: true, given: map[string]string{}}
-	if setup != nil {
-		setup(c)
-	}
-	err := fn(ctx, c)
-	out := strings.TrimRight(buf.String(), "\n")
-	if len(buf.Bytes()) > 0 {
-		return json.RawMessage(buf.Bytes()), out, err
-	}
-	return nil, out, err
-}
-
-func jsonCheckAPI(ctx context.Context, a *account) (json.RawMessage, string, error) {
-	var buf bytes.Buffer
-	c := &call{account: a, out: &buf, json: true}
-	err := check(ctx, c)
-	out := strings.TrimRight(buf.String(), "\n")
-	if len(buf.Bytes()) == 0 {
-		return nil, out, err
-	}
-	return json.RawMessage(buf.Bytes()), out, err
-}
-
-func commandRun(ctx context.Context, a *account, fn func(context.Context, *call) error, setup func(*call)) (string, error) {
-	var buf bytes.Buffer
-	c := &call{account: a, out: &buf, given: map[string]string{}}
-	if setup != nil {
-		setup(c)
-	}
-	err := fn(ctx, c)
-	return strings.TrimRight(buf.String(), "\n"), err
-}
-
-func classifyAPI(err error, out string) (int, bool) {
-	if err == nil {
-		return http.StatusOK, false
-	}
-	var changed changedError
-	if errors.As(err, &changed) {
-		return http.StatusPreconditionFailed, false
-	}
-	msg := err.Error()
-	if strings.Contains(msg, "To go on:") || strings.Contains(msg, "To reboot after a warning:") {
-		return http.StatusConflict, true
-	}
-	if strings.Contains(msg, "nothing was written") || strings.Contains(msg, "nothing was deleted") ||
-		strings.Contains(msg, "nothing was rebooted") || strings.Contains(msg, "not every file was written") ||
-		strings.Contains(msg, "the files are written, but") {
-		return http.StatusConflict, false
-	}
-	if isAWS(err) {
-		return http.StatusBadGateway, false
-	}
-	return http.StatusBadRequest, false
-}
-
-func isAWS(err error) bool {
-	if err == nil {
-		return false
-	}
-	s := err.Error()
-	return strings.HasPrefix(s, "write s3://") || strings.HasPrefix(s, "delete s3://") ||
-		strings.Contains(s, "ec2:") || strings.Contains(s, "ssm:") || strings.HasPrefix(s, "read s3://") ||
-		advice(err) != ""
-}
-
+// apiErr answers a failure. NeedYes says that the request goes through with "yes": true.
 type apiErr struct {
 	Error   string `json:"error"`
 	Output  string `json:"output,omitempty"`
 	NeedYes bool   `json:"need_yes,omitempty"`
+}
+
+// fresh is the account for one request. It has its own picture of the bucket: the requests of the UI do
+// not share what they have read.
+func (a *account) fresh() *account {
+	b := *a
+	b.objects = map[string]object{}
+	b.verdicts = map[string]verdict{}
+	return &b
+}
+
+// commandRun runs a command of the CLI with its output in a buffer. setup sets the arguments and flags.
+func commandRun(ctx context.Context, a *account, fn func(context.Context, *call) error, setup func(*call)) (string, error) {
+	out, _, err := runCall(ctx, a, fn, setup, false)
+	return out, err
+}
+
+// jsonCommand is commandRun with --json: the output is the JSON of the command.
+func jsonCommand(ctx context.Context, a *account, fn func(context.Context, *call) error, setup func(*call)) (json.RawMessage, error) {
+	out, _, err := runCall(ctx, a, fn, setup, true)
+	return json.RawMessage(out), err
+}
+
+func runCall(ctx context.Context, a *account, fn func(context.Context, *call) error, setup func(*call), asJSON bool) (string, bool, error) {
+	var buf bytes.Buffer
+	c := &call{account: a, out: &buf, json: asJSON, given: map[string]string{}}
+	if setup != nil {
+		setup(c)
+	}
+	err := fn(ctx, c)
+	return strings.TrimRight(buf.String(), "\n"), buf.Len() > 0, err
+}
+
+// classify says which status an error of a command gets. A change by somebody else is 412, a refusal is
+// 409, an error of AWS is 502, and the rest is a bad request. needYes: "yes": true goes through.
+func classify(err error) (status int, needYes bool) {
+	var changed changedError
+	var refused refusal
+	switch {
+	case errors.As(err, &changed):
+		return http.StatusPreconditionFailed, false
+	case errors.As(err, &refused):
+		return http.StatusConflict, refused.yes
+	case errors.As(err, new(*smithy.OperationError)):
+		return http.StatusBadGateway, false
+	}
+	return http.StatusBadRequest, false
 }
 
 func writeAPIJSON(w http.ResponseWriter, status int, v any) {
@@ -100,17 +82,22 @@ func writeAPIJSON(w http.ResponseWriter, status int, v any) {
 	_ = enc.Encode(v)
 }
 
-func writeAPIFail(w http.ResponseWriter, status int, err error, out string, needYes bool) {
+// writeAPIFail answers with the error of a command, and with what the command printed before it.
+func writeAPIFail(w http.ResponseWriter, err error, out string) {
+	status, needYes := classify(err)
 	msg := err.Error()
 	if a := advice(err); a != "" && status == http.StatusBadGateway {
-		msg = msg + "\n" + a
+		msg += "\n" + a
 	}
 	writeAPIJSON(w, status, apiErr{Error: msg, Output: out, NeedYes: needYes})
 }
 
-func decodeBody(r *http.Request, max int64, v any) error {
-	defer r.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(r.Body, max))
+func writeAPIStatus(w http.ResponseWriter, status int, err error) {
+	writeAPIJSON(w, status, apiErr{Error: err.Error()})
+}
+
+func decodeBody(r *http.Request, v any) error {
+	data, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err != nil {
 		return fmt.Errorf("read body: %w", err)
 	}
@@ -120,12 +107,36 @@ func decodeBody(r *http.Request, max int64, v any) error {
 	return nil
 }
 
-func checkEtag(key, got, want string) error {
-	if want == "" {
-		return fmt.Errorf("If-Match is required")
+// matches fails with changedError when the object is not the version that the caller read.
+func (a *account) matches(ctx context.Context, key, want string) error {
+	old, err := a.read(ctx, key)
+	if err != nil {
+		return err
 	}
-	if got != want {
+	if !old.found {
+		return fmt.Errorf("%s does not exist", key)
+	}
+	if old.etag != want {
 		return changedError(key)
+	}
+	return nil
+}
+
+func validIDs(ids []string) error {
+	if len(ids) == 0 {
+		return errors.New("ids is required")
+	}
+	for _, id := range ids {
+		if !validID.MatchString(id) {
+			return fmt.Errorf("%q is not a valid instance id", id)
+		}
+	}
+	return nil
+}
+
+func validDefinition(name string) error {
+	if !validName.MatchString(name) {
+		return fmt.Errorf("%q is not a valid definition name", name)
 	}
 	return nil
 }
@@ -136,56 +147,31 @@ type instanceBody struct {
 	Yes    bool     `json:"yes"`
 }
 
-func (b instanceBody) ids() ([]string, error) {
-	if len(b.IDs) == 0 {
-		return nil, fmt.Errorf("ids is required")
-	}
-	for _, id := range b.IDs {
-		if !validID.MatchString(id) {
-			return nil, fmt.Errorf("%q is not a valid instance id", id)
-		}
-	}
-	return b.IDs, nil
+// instanceVerbs are the actions of an instance, with the command that does each.
+var instanceVerbs = map[string]func(context.Context, *call) error{
+	"install":       riskier("install", true),
+	"hold":          safer("hold", true),
+	"local":         safer("local", true),
+	"clear-install": safer("install", false),
+	"clear-hold":    riskier("hold", false),
+	"clear-local":   riskier("local", false),
+	"reboot":        riskier("", false),
+	"forget":        instanceForget,
 }
 
 func runInstanceVerb(ctx context.Context, a *account, verb string, body instanceBody) (string, error) {
-	ids, err := body.ids()
-	if err != nil {
-		return "", err
-	}
-	var fn func(context.Context, *call) error
-	switch verb {
-	case "install":
-		fn = riskier("install", true)
-	case "hold":
-		fn = safer("hold", true)
-	case "local":
-		fn = safer("local", true)
-	case "clear-install":
-		fn = safer("install", false)
-	case "clear-hold":
-		fn = riskier("hold", false)
-	case "clear-local":
-		fn = riskier("local", false)
-	case "reboot":
-		fn = riskier("", false)
-	case "forget":
-		fn = instanceForget
-	default:
+	fn, ok := instanceVerbs[verb]
+	if !ok {
 		return "", fmt.Errorf("unknown action %q", verb)
 	}
-	typed := fmt.Sprintf("ec2-install-boot instance %s %s", verb, strings.Join(ids, " "))
+	if err := validIDs(body.IDs); err != nil {
+		return "", err
+	}
 	return commandRun(ctx, a, fn, func(c *call) {
-		c.args = ids
+		c.args = body.IDs
 		c.reboot = body.Reboot
 		c.yes = body.Yes
-		c.typed = typed
-		if verb == "reboot" {
-			c.reboot = true
-		}
-		if verb == "forget" {
-			c.reboot = false
-		}
+		c.typed = fmt.Sprintf("ec2-install-boot instance %s %s", verb, strings.Join(body.IDs, " "))
 	})
 }
 
@@ -195,16 +181,11 @@ type instanceSetBody struct {
 }
 
 func runInstanceSet(ctx context.Context, a *account, body instanceSetBody) (string, error) {
-	if len(body.IDs) == 0 {
-		return "", fmt.Errorf("ids is required")
+	if err := validIDs(body.IDs); err != nil {
+		return "", err
 	}
 	if len(body.Keys) == 0 {
-		return "", fmt.Errorf("keys is required")
-	}
-	for _, id := range body.IDs {
-		if !validID.MatchString(id) {
-			return "", fmt.Errorf("%q is not a valid instance id", id)
-		}
+		return "", errors.New("keys is required")
 	}
 	return commandRun(ctx, a, instanceSet, func(c *call) {
 		c.args = body.IDs
@@ -217,89 +198,48 @@ type definitionWriteBody struct {
 	Keys map[string]string `json:"keys"`
 }
 
-func runDefinitionCreate(ctx context.Context, a *account, name string, body definitionWriteBody) (string, error) {
-	if !validName.MatchString(name) {
-		return "", fmt.Errorf("%q is not a valid definition name", name)
+func runDefinitionWrite(ctx context.Context, a *account, fn func(context.Context, *call) error, name string, body definitionWriteBody) (string, error) {
+	if err := validDefinition(name); err != nil {
+		return "", err
 	}
 	if len(body.Keys) == 0 {
-		return "", fmt.Errorf("keys is required")
+		return "", errors.New("keys is required")
 	}
-	return commandRun(ctx, a, definitionCreate, func(c *call) {
+	return commandRun(ctx, a, fn, func(c *call) {
 		c.args = []string{name}
 		c.given = body.Keys
 	})
 }
 
-func runDefinitionSet(ctx context.Context, a *account, name string, ifMatch string, body definitionWriteBody) (string, error) {
-	if !validName.MatchString(name) {
-		return "", fmt.Errorf("%q is not a valid definition name", name)
+// definitionDoc is definition show, with the version of the file for If-Match.
+func definitionDoc(ctx context.Context, a *account, name string) (map[string]any, error) {
+	if err := validDefinition(name); err != nil {
+		return nil, err
 	}
-	if len(body.Keys) == 0 {
-		return "", fmt.Errorf("keys is required")
-	}
-	key := definitionFile(name)
-	old, err := a.read(ctx, key)
-	if err != nil {
-		return "", err
-	}
-	if !old.found {
-		return "", fmt.Errorf("%s does not exist", key)
-	}
-	if err := checkEtag(key, old.etag, ifMatch); err != nil {
-		return "", err
-	}
-	return commandRun(ctx, a, definitionSet, func(c *call) {
-		c.args = []string{name}
-		c.given = body.Keys
-	})
-}
-
-func definitionShowJSON(ctx context.Context, a *account, name string) (json.RawMessage, string, error) {
-	data, out, err := jsonCommand(ctx, a, definitionShow, func(c *call) { c.args = []string{name} })
-	key := definitionFile(name)
-	obj, rerr := a.read(ctx, key)
-	if rerr != nil {
-		return data, out, errors.Join(err, rerr)
-	}
-	if obj.found && len(data) > 0 {
-		var m map[string]json.RawMessage
-		if json.Unmarshal(data, &m) == nil {
-			m["ETAG"] = json.RawMessage(mustJSON(obj.etag))
-			data, _ = json.Marshal(m)
-		}
-	}
-	return data, out, err
-}
-
-func mustJSON(s string) string {
-	b, _ := json.Marshal(s)
-	return string(b)
-}
-
-func scriptShowMeta(ctx context.Context, a *account, name string) (body string, etag string, err error) {
-	if !validName.MatchString(name) {
-		return "", "", fmt.Errorf("%q is not a valid script name", name)
-	}
-	obj, err := a.read(ctx, scriptFile(name))
-	if err != nil {
-		return "", "", err
-	}
-	if !obj.found {
-		return "", "", fmt.Errorf("%s does not exist", scriptFile(name))
-	}
-	return string(obj.data), obj.etag, nil
-}
-
-func machinesUsingDefinition(ctx context.Context, a *account, name string) ([]string, error) {
-	machines, err := a.fleet(ctx)
+	data, err := jsonCommand(ctx, a, definitionShow, func(c *call) { c.args = []string{name} })
 	if err != nil {
 		return nil, err
 	}
-	var ids []string
-	for _, m := range machines {
-		if a.uses(m) && m.definition == name {
-			ids = append(ids, m.id)
-		}
+	var doc map[string]any
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return nil, err
 	}
-	return ids, nil
+	obj, err := a.read(ctx, definitionFile(name))
+	if err != nil {
+		return nil, err
+	}
+	doc["ETAG"] = obj.etag
+	return doc, nil
+}
+
+// readScript reads scripts/NAME.
+func readScript(ctx context.Context, a *account, name string) (object, error) {
+	if !validName.MatchString(name) {
+		return object{}, fmt.Errorf("%q is not a valid script name", name)
+	}
+	obj, err := a.read(ctx, scriptFile(name))
+	if err == nil && !obj.found {
+		err = fmt.Errorf("%s does not exist", scriptFile(name))
+	}
+	return obj, err
 }

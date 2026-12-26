@@ -1,31 +1,20 @@
 'use strict';
 
+/* ---------- helpers. Everything from the API goes into the page as text, never as HTML. ---------- */
 const $ = (s, r = document) => r.querySelector(s);
-const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 
-let bucket = { name: '', region: '' };
-let lastRead = Date.now();
-let machinePoll = null;
-
-const NAV = [
-  { page: 'machines', href: '#/machines', label: 'Machines', icon: 'machines' },
-  { page: 'definitions', href: '#/definitions', label: 'Definitions', icon: 'definitions' },
-  { page: 'scripts', href: '#/scripts', label: 'Scripts', icon: 'scripts' },
-  { page: 'check', href: '#/check', label: 'Check', icon: 'check' },
-];
-
-function clear(el) {
-  while (el.firstChild) el.removeChild(el.firstChild);
-}
-
-function text(el, s) {
-  el.textContent = s ?? '';
-}
-
-function el(tag, cls, txt) {
+// h builds an element. A string child becomes a text node.
+function h(tag, props, ...kids) {
   const e = document.createElement(tag);
-  if (cls) e.className = cls;
-  if (txt != null) e.textContent = txt;
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v == null || v === false) continue;
+    if (k === 'class') e.className = v;
+    else if (k === 'for') e.htmlFor = v;
+    else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+    else if (k in e) e[k] = v;
+    else e.setAttribute(k, v === true ? '' : v);
+  }
+  e.append(...kids.flat(Infinity).filter(k => k != null && k !== false));
   return e;
 }
 
@@ -35,488 +24,834 @@ function icon(name) {
   svg.setAttribute('aria-hidden', 'true');
   const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
   use.setAttribute('href', '#i-' + name);
-  svg.appendChild(use);
+  svg.append(use);
   return svg;
 }
 
+const plural = (n, one, many = one + 's') => n + ' ' + (n === 1 ? one : many);
+const link = (href, text, cls) => h('a', { href, class: cls }, text);
+const faint = text => h('span', { class: 'faint' }, text);
+const code = text => h('code', {}, text);
+
+// ago says how long ago a time was: 40s, 12m, 3h, 5d.
+function ago(iso) {
+  if (!iso) return '';
+  const s = Math.max(0, (Date.now() - Date.parse(iso)) / 1000);
+  if (s < 120) return Math.floor(s) + 's';
+  if (s < 7200) return Math.floor(s / 60) + 'm';
+  if (s < 172800) return Math.floor(s / 3600) + 'h';
+  return Math.floor(s / 86400) + 'd';
+}
+const agoText = iso => (iso ? ago(iso) + ' ago' : 'never');
+
+class ApiError extends Error {}
+
+// api asks the API. A body that is a string is sent as it is, anything else as JSON.
 async function api(method, path, body, headers = {}) {
-  const opts = { method, headers: { ...headers } };
-  if (body != null) {
-    opts.headers['Content-Type'] = 'application/json';
-    opts.body = typeof body === 'string' ? body : JSON.stringify(body);
+  const init = { method, headers: { ...headers } };
+  if (typeof body === 'string') {
+    init.body = body;
+    init.headers['Content-Type'] = 'text/plain';
+  } else if (body !== undefined) {
+    init.body = JSON.stringify(body);
+    init.headers['Content-Type'] = 'application/json';
   }
-  const r = await fetch('/api/' + path, opts);
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) {
-    const err = new Error(j.error || r.statusText);
-    err.status = r.status;
-    err.output = j.output;
-    err.needYes = j.need_yes;
-    throw err;
+  const r = await fetch('/api/' + path, init);
+  const data = await r.json();
+  if (!r.ok) throw Object.assign(new ApiError(data.error), { status: r.status, output: data.output, needYes: data.need_yes === true });
+  return data;
+}
+
+// The sentences of an error, as the CLI says them.
+const sentences = e => [h('pre', { class: 'lines' }, e.message), e.output && h('pre', { class: 'lines soft' }, e.output)];
+const note = (kind, ic, ...kids) => h('div', { class: 'note is-' + kind, role: kind === 'bad' ? 'alert' : null }, icon(ic), h('div', {}, ...kids));
+const errorNote = e => note('bad', 'error', sentences(e));
+
+function toast(text) {
+  const t = h('div', { class: 'toast' }, h('span', { class: 'lines' }, text));
+  $('#toasts').append(t);
+  setTimeout(() => t.remove(), 9000);
+}
+
+/* ---------- the dialog. ask resolves when the person has chosen: {reboot} for the button, null for the rest. ---------- */
+function ask({ title, parts = [], ok, danger, reboot }) {
+  const dlg = $('#dlg');
+  const box = reboot === undefined ? null : h('label', { class: 'box' }, h('input', { type: 'checkbox', checked: reboot }), 'Reboot now');
+  const form = h('form', { method: 'dialog' }, h('h2', { id: 'dlg-t' }, title), parts, box,
+    h('div', { class: 'foot' }, h('button', { class: 'btn', value: 'cancel' }, ok ? 'Cancel' : 'Close'),
+      ok && h('button', { class: 'btn ' + (danger ? 'wipe' : 'pri'), value: 'ok' }, ok)));
+  dlg.replaceChildren(form);
+  dlg.returnValue = '';
+  return new Promise(resolve => {
+    dlg.addEventListener('close', () => resolve(dlg.returnValue === 'ok' ? { reboot: box ? $('input', box).checked : false } : null), { once: true });
+    dlg.showModal();
+  });
+}
+
+/* ---------- the states of a machine, from what the API says ---------- */
+const GROUPS = { up: 'In stage 2', moving: 'Moving', parked: 'In stage 0', needs: 'Need you', off: 'Stopped' };
+const FILES = ['hold', 'local', 'install'];
+
+// filesOf: the files of an instance with the time of each. The list has them, and the page of one machine has flags.
+function filesOf(m) {
+  if (m.FILES) return m.FILES;
+  const files = {};
+  for (const f of FILES) if (m[f.toUpperCase()]) files[f] = m[f.toUpperCase() + '_SINCE'];
+  return files;
+}
+const problemsOf = m => [].concat(m.PROBLEM || []).filter(Boolean);
+
+function stateOf(m) {
+  const files = filesOf(m);
+  let s;
+  if (m.EC2_STATE !== 'running') s = [m.EC2_STATE === 'gone' ? 'Gone' : 'Stopped', 'off', null];
+  else if (m.NOW === 'stage 0 runs') s = [files.install ? 'Installing' : 'Stage 0 runs', 'moving', [20, 4]];
+  else if (m.NOW === 'has not reached stage 0 yet') s = ['Rebooting', 'moving', [9, 12]];
+  else if (m.NOW === 'stage 0 stays') s = files.hold ? ['Holding', 'parked', [20, 4]] : ['Failed', 'needs', [20, 4]];
+  else if (m.NOW === 'left stage 0') s = ['Stage 2', 'up', [31, 12]];
+  else s = ['No report', 'parked', null];
+  if (s[1] !== 'off' && problemsOf(m).length) s[1] = 'needs';
+  return { label: s[0], group: s[1], lamp: s[2] };
+}
+
+function pill(m) {
+  const s = stateOf(m);
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('class', 'glyph g-' + s.group);
+  svg.setAttribute('viewBox', '0 0 40 16');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', 'M2 12h36M9 12l6-8h10l6 8');
+  svg.append(path);
+  for (const [x, y] of [[9, 12], [20, 4], [31, 12]]) {
+    const lit = s.lamp && s.lamp[0] === x && s.lamp[1] === y;
+    const c = document.createElementNS(ns, 'circle');
+    c.setAttribute('cx', x);
+    c.setAttribute('cy', y);
+    c.setAttribute('r', lit ? 3.7 : 2.4);
+    if (lit) c.setAttribute('class', 'lit');
+    svg.append(c);
   }
-  return j;
+  return h('span', { class: 'pill' }, svg, s.label);
 }
 
-async function apiJSON(path) {
-  const r = await fetch('/api/' + path);
-  const j = await r.json();
-  if (!r.ok) throw Object.assign(new Error(j.error || 'failed'), j, { status: r.status });
-  return j;
+const label = m => m.NAME || m.INSTANCE_ID;
+const filePills = m => {
+  const names = Object.keys(filesOf(m));
+  return names.length ? names.map(f => h('span', { class: 'tag file' }, f)) : faint('none');
+};
+
+function bar(rows) {
+  const count = {};
+  for (const m of rows) count[stateOf(m).group] = (count[stateOf(m).group] || 0) + 1;
+  const parts = Object.keys(GROUPS).filter(g => count[g]);
+  return h('div', { class: 'bar', role: 'img', 'aria-label': parts.map(g => count[g] + ' ' + GROUPS[g].toLowerCase()).join(', ') || 'No machines' },
+    parts.map(g => h('span', { class: g, style: 'flex:' + count[g], title: count[g] + ' ' + GROUPS[g].toLowerCase() })));
 }
 
-function toast(msg) {
-  const box = $('#toasts');
-  const t = el('div', 'toast');
-  text(t, msg);
-  box.appendChild(t);
-  setTimeout(() => t.remove(), 6000);
+/* ---------- the actions on machines ---------- */
+// What the button says that confirms each action, and if the action reboots.
+const VERBS = {
+  install: { title: 'Install', ok: 'Wipe disk 1 and install', reboot: true, danger: true },
+  reboot: { title: 'Reboot', ok: 'Reboot', reboot: true },
+  hold: { title: 'Hold', ok: 'Hold and reboot', reboot: true },
+  local: { title: 'Boot local', ok: 'Boot local and reboot', reboot: true },
+  'clear-hold': { title: 'Clear hold on', ok: 'Clear hold and reboot', reboot: true },
+  'clear-local': { title: 'Clear local on', ok: 'Clear local and reboot', reboot: true },
+  'clear-install': { title: 'Clear install on', ok: 'Clear install', reboot: false },
+  forget: { title: 'Forget', ok: 'Delete the folder', reboot: false, danger: true },
+};
+
+// act does one action on machines. It asks the API without "yes" first. It resolves when the person
+// and the API are done: {reboot} when the API did it, null when it did not.
+async function act(verb, ids) {
+  const v = VERBS[verb];
+  const who = ids.length === 1 ? ids[0] : plural(ids.length, 'machine');
+  let reboot = v.reboot;
+  if (verb === 'install') {
+    const go = await ask({
+      title: `Install ${who}?`,
+      parts: h('p', {}, 'The next boot wipes disk 1 and installs stage 1 and stage 2. What is on disk 1 is lost.'),
+      ok: v.ok, danger: true, reboot: true,
+    });
+    if (!go) return null;
+    ({ reboot } = go);
+  }
+  return send(verb, ids, reboot, false);
 }
 
-function showErr(err) {
-  const parts = [err.message];
-  if (err.output) parts.push(err.output);
-  toast(parts.filter(Boolean).join('\n'));
+async function send(verb, ids, reboot, yes) {
+  const v = VERBS[verb];
+  const who = ids.length === 1 ? ids[0] : plural(ids.length, 'machine');
+  try {
+    const r = await api('POST', 'instances/' + verb, { ids, reboot, yes });
+    toast(r.output);
+    return { reboot };
+  } catch (e) {
+    if (!(e instanceof ApiError)) throw e;
+    if (e.status === 409 && e.needYes && !yes) {
+      const go = await ask({ title: `${v.title} ${who}?`, parts: sentences(e), ok: v.ok, danger: v.danger });
+      return go ? send(verb, ids, reboot, true) : null;
+    }
+    await ask({ title: `${v.title} ${who}: not done`, parts: sentences(e) });
+    return null;
+  }
 }
 
-function setNav(page) {
-  $$('.side a[data-page]').forEach((a) => {
+// confirmThen asks, then runs the call. An error shows its sentences, and the dialog has no button that goes on.
+async function confirmThen(title, parts, ok, call) {
+  if (!await ask({ title, parts, ok, danger: true })) return null;
+  try {
+    return await call();
+  } catch (e) {
+    if (!(e instanceof ApiError)) throw e;
+    await ask({ title: 'Not done', parts: sentences(e) });
+    return null;
+  }
+}
+
+/* ---------- the shell ---------- */
+const counts = {};
+let lastRead = '';
+
+function drawNav() {
+  const item = (page, text, ic) => h('li', {}, h('a', { href: '#/' + page, 'data-page': page }, icon(ic), text,
+    counts[page] == null ? null : h('span', { class: 'num' + (page === 'check' && counts[page] ? ' on' : '') }, counts[page])));
+  $('#nav').replaceChildren(h('h2', {}, 'Fleet'), h('ul', {}, item('machines', 'Machines', 'machines')),
+    h('h2', {}, 'Bucket'), h('ul', {}, item('definitions', 'Definitions', 'definitions'), item('scripts', 'Scripts', 'scripts'), item('check', 'Check', 'check')));
+  markNav();
+}
+
+function markNav() {
+  const first = location.hash.replace(/^#\/?/, '').split(/[/?]/)[0];
+  const page = first.startsWith('new-') ? first.slice(4) + 's' : first;
+  for (const a of document.querySelectorAll('.side a[data-page]')) {
     if (a.dataset.page === page) a.setAttribute('aria-current', 'page');
     else a.removeAttribute('aria-current');
-  });
+  }
 }
 
 function setCrumbs(parts) {
-  const ol = $('#crumbs');
-  clear(ol);
-  parts.forEach((p, i) => {
-    const li = el('li');
-    if (p.href) {
-      const a = el('a', '', p.label);
-      a.href = p.href;
-      li.appendChild(a);
+  $('#crumbs').replaceChildren(...parts.map(([text, href], i) => h('li', {}, href && i < parts.length - 1 ? link(href, text) : h('span', {}, text))));
+}
+
+function read() {
+  lastRead = new Date().toLocaleTimeString();
+  $('#read').textContent = lastRead;
+}
+
+// loadCounts reads the lists for the numbers in the navigation. A failure shows in the number.
+async function loadCounts() {
+  const get = async (key, path, count) => {
+    try {
+      counts[key] = count(await api('GET', path));
+    } catch (e) {
+      counts[key] = '!';
+      $('.side').title = e.message;
+    }
+    drawNav();
+  };
+  await Promise.all([
+    get('machines', 'instances', r => r.length),
+    get('definitions', 'definitions', r => r.length),
+    get('scripts', 'scripts', r => r.length),
+    get('check', 'check', r => r.FINDINGS.length),
+  ]);
+}
+
+/* ---------- Machines ---------- */
+const GROUP_ORDER = ['needs', 'moving', 'parked', 'up', 'off'];
+
+async function machinesPage(_, params) {
+  const rows = await api('GET', 'instances');
+  counts.machines = rows.length;
+  drawNav();
+  const view = { state: params.get('state') || '', q: params.get('q') || '', def: params.get('def') || '', pending: params.get('pending') === '1' };
+  const chosen = new Set();
+  const defs = [...new Set(rows.map(m => m.DEFINITION).filter(Boolean))].sort();
+  const sorted = [...rows].sort((a, b) => GROUP_ORDER.indexOf(stateOf(a).group) - GROUP_ORDER.indexOf(stateOf(b).group) || label(a).localeCompare(label(b)));
+  const tools = h('div', { class: 'tools' });
+  const chips = h('div', { class: 'chips', role: 'group', 'aria-label': 'Show machines by state' });
+  const tbody = h('tbody', { id: 'rows' });
+  const all = h('input', { type: 'checkbox', id: 'sel-all', 'aria-label': 'Select all machines shown' });
+  const needs = sorted.filter(m => stateOf(m).group === 'needs');
+
+  const shown = () => sorted.filter(m => {
+    const s = stateOf(m);
+    const text = [label(m), m.INSTANCE_ID, m.DEFINITION, s.label, ...Object.keys(filesOf(m))].join(' ').toLowerCase();
+    return (!view.state || s.group === view.state) && (!view.def || m.DEFINITION === view.def) &&
+      (!view.pending || Object.keys(filesOf(m)).length) && text.includes(view.q.toLowerCase().trim());
+  });
+
+  const keep = () => {
+    const p = new URLSearchParams();
+    if (view.state) p.set('state', view.state);
+    if (view.q) p.set('q', view.q);
+    if (view.def) p.set('def', view.def);
+    if (view.pending) p.set('pending', '1');
+    history.replaceState(null, '', '#/machines' + (p.size ? '?' + p : ''));
+  };
+
+  const doAll = async verb => {
+    if (await act(verb, [...chosen])) route();
+  };
+
+  const drawTools = () => {
+    const find = h('input', { id: 'q', type: 'search', 'aria-label': 'Find a machine by name, id, definition or state', placeholder: 'Find by name, id or definition', value: view.q,
+      oninput: e => { view.q = e.target.value; keep(); draw(false); } });
+    const def = h('select', { id: 'def', 'aria-label': 'Definition', onchange: e => { view.def = e.target.value; keep(); draw(false); } },
+      h('option', { value: '' }, 'All definitions'), defs.map(d => h('option', { selected: d === view.def }, d)));
+    const pending = h('input', { type: 'checkbox', id: 'pending', checked: view.pending, onchange: e => { view.pending = e.target.checked; keep(); draw(false); } });
+    if (chosen.size) {
+      tools.replaceChildren(h('b', {}, plural(chosen.size, 'machine') + ' selected'),
+        h('div', { class: 'btns' }, ['install', 'hold', 'local', 'reboot'].map(v => h('button', { class: 'btn sm', type: 'button', onclick: () => doAll(v) }, { install: 'Install', hold: 'Hold', local: 'Boot local', reboot: 'Reboot' }[v])),
+          h('button', { class: 'btn sm bare', type: 'button', onclick: () => { chosen.clear(); draw(); } }, 'Clear the selection')));
     } else {
-      const span = el('span', '', p.label);
-      li.appendChild(span);
+      tools.replaceChildren(h('div', { class: 'find' }, icon('search'), find), h('label', {}, h('span', { class: 'sr' }, 'Definition'), def),
+        h('label', { class: 'box' }, pending, 'Only with a pending file'), h('span', { class: 'end', id: 'count' }));
     }
-    ol.appendChild(li);
-  });
-}
-
-function buildNav() {
-  const nav = $('#nav');
-  clear(nav);
-  NAV.forEach((item) => {
-    const h2 = document.createElement('h2');
-    if (item === NAV[0]) text(h2, 'Operate');
-    nav.appendChild(h2);
-    const ul = el('ul');
-    const li = el('li');
-    const a = el('a', '', item.label);
-    a.href = item.href;
-    a.dataset.page = item.page;
-    a.prepend(icon(item.icon));
-    li.appendChild(a);
-    ul.appendChild(li);
-    nav.appendChild(ul);
-  });
-}
-
-function stopMachinePoll() {
-  if (machinePoll) clearInterval(machinePoll);
-  machinePoll = null;
-}
-
-async function refreshBucket() {
-  const j = await apiJSON('bucket');
-  bucket = j;
-  text($('#bucket-name'), bucket.name);
-  text($('#bucket-region'), bucket.region);
-  lastRead = Date.now();
-  text($('#read'), 'just now');
-}
-
-function fmtProblem(p) {
-  if (!p) return '';
-  if (Array.isArray(p)) return p.join('; ');
-  return String(p);
-}
-
-async function showMachines() {
-  stopMachinePoll();
-  setNav('machines');
-  setCrumbs([{ label: 'Machines' }]);
-  const main = $('#main');
-  clear(main);
-  const head = el('section', 'head');
-  const h1 = el('h1', '', 'Machines');
-  head.appendChild(h1);
-  const sub = el('p', 'soft');
-  main.appendChild(head);
-
-  const list = await apiJSON('instances');
-  const rows = Array.isArray(list) ? list : [];
-  text(sub, rows.length + ' in this bucket.');
-  head.appendChild(sub);
-
-  const tools = el('div', 'tools');
-  const acts = el('div', 'btns');
-  const sel = new Set();
-  const act = async (verb) => {
-    if (!sel.size) return toast('Select at least one machine.');
-    await confirmAction(verb, [...sel], verb === 'install');
-    route();
   };
-  [['hold', 'Hold'], ['local', 'Boot local'], ['install', 'Install'], ['reboot', 'Reboot']].forEach(([v, l]) => {
-    const b = el('button', 'btn sm', l);
-    b.type = 'button';
-    b.onclick = () => act(v);
-    acts.appendChild(b);
-  });
-  tools.appendChild(acts);
-  main.appendChild(tools);
 
-  const table = el('table', 'tbl');
-  const thead = el('thead');
-  const hr = el('tr');
-  ['', 'ID', 'Name', 'EC2', 'Definition', 'Now', 'SSM', 'Problem'].forEach((h, i) => {
-    const th = el('th');
-    if (i === 0) th.className = 'c-sel';
-    text(th, h);
-    hr.appendChild(th);
+  // draw fills the table. With full it also draws the tools again, which a keystroke in the find box must not do.
+  const draw = (full = true) => {
+    if (full) drawTools();
+    const list = shown();
+    const counted = {};
+    for (const m of rows) counted[stateOf(m).group] = (counted[stateOf(m).group] || 0) + 1;
+    chips.replaceChildren(...[['', 'All', rows.length], ...Object.entries(GROUPS).map(([g, t]) => [g, t, counted[g] || 0])].map(([g, t, n]) =>
+      h('button', { class: 'chip', type: 'button', 'aria-pressed': String(view.state === g), onclick: () => { view.state = g; keep(); draw(); } },
+        g && h('span', { class: 'dot ' + g }), t + ' ', h('b', {}, n))));
+    if ($('#count')) $('#count').textContent = list.length === rows.length ? '' : `${list.length} of ${rows.length} shown`;
+    tbody.replaceChildren(...list.map(m => h('tr', {},
+      h('td', { class: 'c-sel' }, h('input', { type: 'checkbox', 'aria-label': 'Select ' + label(m), checked: chosen.has(m.INSTANCE_ID),
+        onchange: e => { e.target.checked ? chosen.add(m.INSTANCE_ID) : chosen.delete(m.INSTANCE_ID); drawTools(); draw(false); } })),
+      h('td', { 'data-l': 'Machine' }, link('#/machines/' + m.INSTANCE_ID, label(m), 'name'), h('span', { class: 'sub mono' }, m.INSTANCE_ID)),
+      h('td', { 'data-l': 'State' }, pill(m), problemsOf(m).map(p => h('span', { class: 'sub lines' }, p))),
+      h('td', { 'data-l': 'Definition' }, m.DEFINITION ? link('#/definitions/' + m.DEFINITION, m.DEFINITION) : faint('not known')),
+      h('td', { 'data-l': 'Pending file' }, filePills(m)),
+      h('td', { 'data-l': 'Last seen' }, m.SSM_LAST_PING ? agoText(m.SSM_LAST_PING) : faint(m.SSM || 'not read')),
+      h('td', { class: 'c-act' }, m.EC2_STATE === 'gone' ? h('button', { class: 'btn sm', type: 'button', onclick: async () => { if (await act('forget', [m.INSTANCE_ID])) route(); } }, 'Forget')
+        : link('#/machines/' + m.INSTANCE_ID, 'Open', 'btn sm')))));
+    if (!list.length) tbody.replaceChildren(h('tr', {}, h('td', { colSpan: 7, class: 'none' }, 'No machine matches.')));
+    const on = list.filter(m => chosen.has(m.INSTANCE_ID)).length;
+    all.checked = list.length > 0 && on === list.length;
+    all.indeterminate = on > 0 && on < list.length;
+  };
+  all.addEventListener('change', () => {
+    for (const m of shown()) all.checked ? chosen.add(m.INSTANCE_ID) : chosen.delete(m.INSTANCE_ID);
+    draw();
   });
-  thead.appendChild(hr);
-  table.appendChild(thead);
-  const tbody = el('tbody');
-  rows.forEach((m) => {
-    const tr = el('tr');
-    const c = el('td', 'c-sel');
-    const cb = document.createElement('input');
-    cb.type = 'checkbox';
-    cb.onchange = () => (cb.checked ? sel.add(m.INSTANCE_ID) : sel.delete(m.INSTANCE_ID));
-    c.appendChild(cb);
-    tr.appendChild(c);
-    const idc = el('td');
-    const a = el('a', 'mono name', m.INSTANCE_ID);
-    a.href = '#/machines/' + m.INSTANCE_ID;
-    idc.appendChild(a);
-    tr.appendChild(idc);
-    tr.appendChild(el('td', '', m.NAME || '—'));
-    tr.appendChild(el('td', '', m.EC2_STATE || ''));
-    tr.appendChild(el('td', '', m.DEFINITION || '—'));
-    tr.appendChild(el('td', '', m.NOW || ''));
-    tr.appendChild(el('td', '', m.SSM || ''));
-    tr.appendChild(el('td', 'soft', fmtProblem(m.PROBLEM)));
-    tbody.appendChild(tr);
-  });
-  if (!rows.length) {
-    const tr = el('tr');
-    const td = el('td', 'none full', 'No machines');
-    td.colSpan = 8;
-    tr.appendChild(td);
-    tbody.appendChild(tr);
-  }
-  table.appendChild(tbody);
-  main.appendChild(table);
+
+  const node = h('div', {},
+    h('div', { class: 'head' }, h('div', {}, h('h1', { tabindex: -1 }, 'Machines'),
+      h('p', {}, `Each of the ${rows.length} machines reads the bucket at every boot. To change one, set a file and reboot it.`))),
+    bar(rows), chips,
+    needs.length ? h('div', { class: 'duo one' }, h('section', { class: 'panel', 'aria-labelledby': 'h-need' },
+      h('h2', { id: 'h-need' }, needs.length === 1 ? '1 machine needs you' : needs.length + ' machines need you'),
+      h('ul', { class: 'need' }, needs.map(m => h('li', {}, h('div', {}, link('#/machines/' + m.INSTANCE_ID, label(m), 'name'), ' ', h('span', { class: 'soft' }, stateOf(m).label),
+        h('p', { class: 'lines' }, problemsOf(m).join('\n') || m.NOW)), link('#/machines/' + m.INSTANCE_ID, 'Open', 'btn sm')))))) : null,
+    tools,
+    h('table', { class: 'tbl', id: 'fleet' }, h('caption', { class: 'sr' }, 'Machines of the bucket ' + $('#bucket-name').textContent),
+      h('thead', {}, h('tr', {}, h('td', { class: 'c-sel' }, all), ['Machine', 'State', 'Definition', 'Pending file', 'Last seen'].map(t => h('th', { scope: 'col' }, t)), h('td'))), tbody));
+  return { title: 'Machines', crumbs: [['Machines']], node, after: () => draw() };
 }
 
-async function showMachine(id) {
-  setNav('machines');
-  setCrumbs([{ label: 'Machines', href: '#/machines' }, { label: id }]);
-  const main = $('#main');
-  clear(main);
+/* ---------- Machine ---------- */
+let watching = null;
+const unsettled = m => m.NOW === 'stage 0 runs' || m.NOW === 'has not reached stage 0 yet';
 
-  const m = await apiJSON('instances/' + encodeURIComponent(id));
-  const head = el('section', 'head');
-  head.appendChild(el('h1', 'mono', id));
-  const p = el('p', 'soft', m.NEXT_BOOT || '');
-  head.appendChild(p);
-  main.appendChild(head);
-
-  const repSec = el('section', 'panel');
-  repSec.appendChild(el('h2', '', 'Report'));
-  const said = el('div', 'mono said');
-  (m.REPORT || []).forEach((line) => {
-    said.appendChild(el('p', '', line));
-  });
-  if (!(m.REPORT || []).length) text(said, '—');
-  repSec.appendChild(said);
-  main.appendChild(repSec);
-
-  const valSec = el('section', 'panel');
-  valSec.appendChild(el('h2', '', 'Values'));
-  const table = el('table', 'tbl mx');
-  const skip = new Set(['REPORT']);
-  Object.keys(m).sort().forEach((k) => {
-    if (skip.has(k) || k.endsWith('_FROM') || k.endsWith('_ORDER')) return;
-    const tr = el('tr');
-    tr.appendChild(el('th', '', k));
-    const td = el('td', 'mono', m[k] == null ? '' : String(m[k]));
-    tr.appendChild(td);
-    const from = m[k + '_FROM'];
-    if (from) tr.appendChild(el('td', 'soft file', from));
-    table.appendChild(tr);
-  });
-  valSec.appendChild(table);
-  main.appendChild(valSec);
-
-  const btns = el('section', 'btns');
-  [['install', 'Install'], ['hold', 'Hold'], ['local', 'Boot local'], ['reboot', 'Reboot'],
-    ['clear-install', 'Clear install'], ['clear-hold', 'Clear hold'], ['clear-local', 'Clear local'], ['forget', 'Forget']].forEach(([v, l]) => {
-    const b = el('button', 'btn', l);
-    b.type = 'button';
-    if (v === 'install') b.classList.add('wipe');
-    b.onclick = () => confirmAction(v, [id], v === 'install').then(() => watchMachine(id));
-    btns.appendChild(b);
-  });
-  main.appendChild(btns);
-
-  if (m.NOW === 'stage 0 runs') watchMachine(id);
+function stopWatch() {
+  if (watching) clearInterval(watching.timer);
+  watching = null;
 }
 
-function watchMachine(id) {
-  stopMachinePoll();
-  machinePoll = setInterval(async () => {
+// startWatch reads the machine again every 3 seconds, until it has settled or 5 minutes are over. It has
+// settled when its stage 0 is not at work, its SSM agent has answered since the action, and its report has
+// stayed the same for 2 reads.
+function startWatch(m) {
+  stopWatch();
+  const w = { id: m.INSTANCE_ID, ping: m.SSM_LAST_PING, key: m.NOW + m.NOW_SINCE, same: 0, until: Date.now() + 5 * 60 * 1000, state: 'reading' };
+  const id = w.id;
+  w.timer = setInterval(async () => {
     try {
-      const m = await apiJSON('instances/' + encodeURIComponent(id));
-      if (m.NOW !== 'stage 0 runs') {
-        stopMachinePoll();
-        showMachine(id);
+      const m = await api('GET', 'instances/' + id);
+      if (watching !== w) return;
+      read();
+      let state = 'reading';
+      const key = m.NOW + m.NOW_SINCE;
+      w.same = key === w.key ? w.same + 1 : 0;
+      w.key = key;
+      if (!unsettled(m) && m.SSM_LAST_PING !== w.ping && w.same >= 2) {
+        stopWatch();
+        state = null;
+      } else if (Date.now() > w.until) {
+        stopWatch();
+        state = 'gave up';
       }
-    } catch { /* keep polling */ }
+      paintMachine(m, state);
+    } catch (e) {
+      if (watching !== w) return;
+      stopWatch();
+      $('#main').prepend(errorNote(e));
+    }
   }, 3000);
+  watching = w;
+  return w;
 }
 
-async function confirmAction(verb, ids, wipeWarn) {
-  const dlg = $('#dlg');
-  clear(dlg);
-  const form = el('form');
-  form.method = 'dialog';
-  const title = el('h2', '', verb);
-  title.id = 'dlg-t';
-  form.appendChild(title);
-  const body = el('p', 'soft');
-  text(body, verb + ' on ' + ids.join(', ') + '. Same rules as the CLI.');
-  form.appendChild(body);
-  if (wipeWarn) {
-    const w = el('p', 'soft');
-    text(w, 'The next boot wipes disk 1 and installs stage 1 and stage 2.');
-    form.appendChild(w);
-  }
-  const rebootL = el('label', 'box');
-  const rebootCb = document.createElement('input');
-  rebootCb.type = 'checkbox';
-  rebootCb.checked = verb === 'install' || verb === 'reboot';
-  rebootL.append(rebootCb, document.createTextNode(' Reboot now'));
-  if (verb === 'forget') rebootL.hidden = true;
-  form.appendChild(rebootL);
-  const yesL = el('label', 'box');
-  const yesCb = document.createElement('input');
-  yesCb.type = 'checkbox';
-  yesL.append(yesCb, document.createTextNode(' I read the warning (yes)'));
-  form.appendChild(yesL);
-  const foot = el('div', 'foot');
-  const cancel = el('button', 'btn', 'Cancel');
-  cancel.type = 'button';
-  cancel.onclick = () => dlg.close();
-  const go = el('button', 'btn pri', 'Confirm');
-  go.type = 'submit';
-  foot.append(cancel, go);
-  form.appendChild(foot);
-  const pre = el('pre', 'said raw');
-  pre.hidden = true;
-  form.appendChild(pre);
-  dlg.appendChild(form);
+let machineForm = null;
+let machineTop = null;
 
-  const run = async (yes) => {
+const WHAT = {
+  hold: 'Stage 0 stays in memory with SSM and touches no disk. It wins over the others.',
+  local: 'Boots the OS on disk 1, even when install is set.',
+  install: 'Stage 0 wipes disk 1 and installs both stages, then deletes this file.',
+};
+const UNDO = { hold: 'clear-hold', local: 'clear-local', install: 'clear-install' };
+const ACTION_BUTTON = { hold: ['hold', 'Hold'], local: ['local', 'Boot local'] };
+
+async function machinePage(id) {
+  stopWatch();
+  let m;
+  try {
+    m = await api('GET', 'instances/' + id);
+  } catch (e) {
+    if (!(e instanceof ApiError) || !e.message.startsWith('EC2 does not know')) throw e;
+    return { title: id, crumbs: [['Machines', '#/machines'], [id]], node: h('div', {}, h('h1', {}, id), errorNote(e),
+      h('p', {}, h('button', { class: 'btn', type: 'button', onclick: async () => { if (await act('forget', [id])) location.hash = '#/machines'; } }, 'Forget it'))) };
+  }
+  machineForm = valuesForm(m, (await api('GET', 'definitions')));
+  const node = h('div', { id: 'machine' });
+  return { title: label(m), crumbs: [['Machines', '#/machines'], [label(m)]], node, after: () => {
+    machineTop = node;
+    paintMachine(m, unsettled(m) ? startWatch(m).state : null);
+  } };
+}
+
+async function actThenWatch(verb, m) {
+  const done = await act(verb, [m.INSTANCE_ID]);
+  if (!done) return;
+  const fresh = await api('GET', 'instances/' + m.INSTANCE_ID);
+  read();
+  paintMachine(fresh, null);
+  if (done.reboot || unsettled(fresh)) paintMachine(fresh, startWatch(m).state);
+}
+
+function paintMachine(m, watchState) {
+  const files = filesOf(m);
+  const id = m.INSTANCE_ID;
+  const own = `instances/${id}/definition.env`;
+  const problems = problemsOf(m);
+  const button = (verb, text, cls = '', disabled = false) => h('button', { class: 'btn ' + cls, type: 'button', disabled, onclick: () => actThenWatch(verb, m) }, text);
+  const running = m.EC2_STATE === 'running';
+  const banner = watchState === 'reading' ? note('info', 'clock', 'Reading again every 3 seconds, until the machine has settled. It stops after 5 minutes.')
+    : watchState === 'gave up' ? note('warn', 'warn', 'The machine did not settle in 5 minutes, so the UI stopped reading it. ',
+      h('button', { class: 'btn sm', type: 'button', onclick: () => route() }, 'Read it again')) : null;
+  const factRow = (fact, value, from) => h('tr', {}, h('td', { 'data-l': 'Fact' }, h('b', {}, fact)), h('td', { class: 'wide full', 'data-l': 'Value' }, value), h('td', { 'data-l': 'Told by' }, from));
+  const state = stateOf(m);
+
+  const values = h('table', { class: 'tbl mx' }, h('caption', { class: 'sr' }, 'The keys of the machine and the file that gives each'),
+    h('thead', {}, h('tr', {}, ['Key', 'Value', 'Comes from'].map(t => h('th', { scope: 'col' }, t)))),
+    h('tbody', {}, ['STAGE1_IMAGE', 'STAGE2_IMAGE', 'TRANSITION', 'STAGE0_SCRIPTS', 'STAGE2_SCRIPTS'].map(k => {
+      const order = m[k + '_ORDER'];
+      return h('tr', {}, h('th', { scope: 'row' }, k),
+        h('td', { 'data-l': 'Value' }, m[k] ? h('span', { class: 'mono' }, m[k]) : faint('not set'),
+          order ? h('ol', { class: 'soft', style: 'margin:4px 0 0 18px' }, order.split(',').map(s => h('li', {}, s))) : null),
+        h('td', { 'data-l': 'Comes from' }, m[k + '_FROM'] ? code(m[k + '_FROM']) : faint('no file')));
+    })));
+
+  const fileRow = f => h('tr', {}, h('td', { 'data-l': 'File' }, code(f)),
+    h('td', { 'data-l': 'Now' }, files[f] ? [h('span', { class: 'tag' }, 'set'), ' ', h('span', { class: 'soft' }, agoText(files[f]))] : faint('not set')),
+    h('td', { class: 'wide full', 'data-l': 'What it does' }, WHAT[f]),
+    h('td', { class: 'c-act' }, files[f] ? button(UNDO[f], 'Clear ' + f, 'sm') : null));
+
+  const top = [
+    h('div', { class: 'head' }, h('div', {}, h('div', { class: 'title' }, h('h1', { tabindex: -1 }, label(m)), pill(m)),
+      h('div', { class: 'meta' }, h('span', { class: 'mono' }, id),
+        h('span', {}, 'Definition ', m.DEFINITION ? link('#/definitions/' + m.DEFINITION, m.DEFINITION) : 'not known'), h('span', {}, 'EC2: ' + m.EC2_STATE))),
+      h('div', { class: 'btns' },
+        files.hold ? button('clear-hold', 'Clear hold', 'pri') : button('hold', 'Hold'),
+        files.local ? button('clear-local', 'Clear local') : button('local', 'Boot local'),
+        button('reboot', 'Reboot', '', !running),
+        files.install ? button('clear-install', 'Clear install', 'bad') : button('install', 'Install', state.group === 'needs' ? 'pri' : 'bad', !running || !!files.local))),
+    banner,
+    files.local ? note('info', 'info', 'Install is off while ', code('local'), ' is set.') : null,
+    problems.map(p => note('bad', 'error', h('span', { class: 'lines' }, p))),
+    m.WARNING ? note('warn', 'warn', h('span', { class: 'lines' }, m.WARNING)) : null,
+  ];
+
+  const sections = [
+    h('section', { class: 'sec', id: 's-now' }, h('h2', {}, 'Now'),
+      h('div', { class: 'said' + (state.group === 'needs' ? ' is-needs' : '') },
+        h('p', {}, m.NOW + (m.NOW_SINCE ? ', since ' + agoText(m.NOW_SINCE) : '')),
+        m.REPORT.length ? h('pre', { class: 'lines raw', 'aria-label': 'The report of stage 0' }, m.REPORT.join('\n')) : h('p', {}, 'The machine has written no report.')),
+      h('table', { class: 'tbl' }, h('caption', { class: 'sr' }, 'What is known about ' + label(m)),
+        h('thead', {}, h('tr', {}, ['Fact', 'Value', 'Told by'].map(t => h('th', { scope: 'col' }, t)))),
+        h('tbody', {},
+          factRow('Report', m.STAGE0_COMMIT ? ['stage 0 commit ', code(m.STAGE0_COMMIT)] : 'none', 'Report'),
+          factRow('SSM agent', m.SSM_LAST_PING ? `${m.SSM}, answered ${agoText(m.SSM_LAST_PING)}` : String(m.SSM ?? 'not read'), 'SSM'),
+          factRow('Instance', m.EC2_STATE, 'EC2'),
+          factRow('Group tag', m.GROUP_ID ? code('ec2-install-boot-group-id = ' + m.GROUP_ID) : 'none, so it uses default', 'EC2')))),
+    h('section', { class: 'sec', id: 's-next' }, h('h2', {}, 'Next boot'), h('p', {}, m.NEXT_BOOT)),
+    h('section', { class: 'sec', id: 's-values' }, h('h2', {}, 'Values'),
+      h('p', {}, 'The machine looks up each key on its own. The first file that has the key gives it.'), values),
+    h('section', { class: 'sec', id: 's-files' }, h('h2', {}, 'Files in S3'),
+      h('p', {}, code(`instances/${id}/`), ' The order is always hold, local, install.'),
+      h('table', { class: 'tbl' }, h('caption', { class: 'sr' }, 'Control files of ' + label(m)),
+        h('thead', {}, h('tr', {}, ['File', 'Now', 'What it does'].map(t => h('th', { scope: 'col' }, t)), h('td'))), h('tbody', {}, FILES.map(fileRow)))),
+    h('section', { class: 'sec', id: 's-own' }, h('h2', {}, 'Values for this machine'),
+      h('p', {}, 'These win over the definition. Leave a field empty to use the value of the definition. Images count at the next install. The file is ', code(own), '.'),
+      machineForm),
+  ];
+  machineTop.replaceChildren(...top, ...sections);
+}
+
+// valuesForm is the form of the values of one machine. It sends the keys that changed, and an empty value removes a key.
+function valuesForm(m, definitions) {
+  const own = `instances/${m.INSTANCE_ID}/definition.env`;
+  const keys = ['STAGE1_IMAGE', 'STAGE2_IMAGE', 'TRANSITION', 'STAGE0_SCRIPTS', 'STAGE2_SCRIPTS'];
+  const first = {};
+  const inputs = {};
+  const field = k => {
+    first[k] = m[k + '_FROM'] === own ? m[k] : '';
+    const input = k === 'TRANSITION'
+      ? h('select', { id: 'own-' + k }, ['', 'switchroot', 'kexec'].map(v => h('option', { value: v, selected: v === first[k] }, v || 'as the definition says')))
+      : h('input', { id: 'own-' + k, class: 'mono', value: first[k], placeholder: m[k] || 'not set', autocomplete: 'off' });
+    inputs[k] = input;
+    return h('div', { class: 'field' }, h('label', { for: 'own-' + k }, k), input);
+  };
+  const def = h('select', { id: 'own-DEFINITION' }, h('option', { value: '' }, 'no change'), h('option', { value: '-' }, 'remove its own definition'),
+    definitions.map(d => h('option', {}, d)));
+  const result = h('div');
+  const save = async () => {
+    const changed = {};
+    for (const k of keys) if (inputs[k].value.trim() !== first[k]) changed[k] = inputs[k].value.trim();
+    if (def.value) changed.DEFINITION = def.value === '-' ? '' : def.value;
+    if (!Object.keys(changed).length) return result.replaceChildren(note('info', 'info', 'Nothing changed.'));
     try {
-      const j = await api('POST', 'instances/' + verb, { ids, reboot: rebootCb.checked, yes });
-      dlg.close();
-      toast(j.output || 'Done');
-      return true;
-    } catch (err) {
-      pre.hidden = false;
-      text(pre, [err.message, err.output].filter(Boolean).join('\n\n'));
-      if (err.needYes) yesCb.checked = false;
-      else throw err;
-      return false;
+      const r = await api('PUT', 'instances', { ids: [m.INSTANCE_ID], keys: changed });
+      toast(r.output);
+      route();
+    } catch (e) {
+      if (!(e instanceof ApiError)) throw e;
+      result.replaceChildren(errorNote(e));
     }
   };
+  return h('form', { class: 'stack', onsubmit: e => { e.preventDefault(); save(); } },
+    h('div', { class: 'field', style: 'max-width:340px' }, h('label', { for: 'own-DEFINITION' }, 'DEFINITION'), def), keys.map(field),
+    h('div', { class: 'btns' }, h('button', { class: 'btn pri', type: 'submit' }, 'Save the values of this machine')), result);
+}
 
-  form.onsubmit = async (e) => {
-    e.preventDefault();
-    await run(yesCb.checked);
+/* ---------- Definitions ---------- */
+const KEYS = ['STAGE1_IMAGE', 'STAGE2_IMAGE', 'TRANSITION', 'STAGE0_SCRIPTS', 'STAGE2_SCRIPTS'];
+const shortImage = image => (image || '').replace(/^docker\.io\//, '');
+
+async function definitionsPage() {
+  const [names, rows] = await Promise.all([api('GET', 'definitions'), api('GET', 'instances')]);
+  const docs = await Promise.all(names.map(n => api('GET', 'definitions/' + n)));
+  counts.definitions = names.length;
+  drawNav();
+  const card = (name, doc) => {
+    const users = rows.filter(m => m.DEFINITION === name);
+    const scripts = k => (doc[k + '_ORDER'] || '').split(',').filter(Boolean);
+    const kv = (t, v) => [h('dt', {}, t), h('dd', {}, v)];
+    return h('li', { class: 'card' }, h('h2', {}, link('#/definitions/' + name, name), h('small', {}, (name === 'default' ? 'the fallback, ' : '') + plural(users.length, 'machine'))),
+      bar(users),
+      h('dl', { class: 'kv' }, kv('Stage 1', doc.STAGE1_IMAGE ? h('span', { class: 'mono', title: doc.STAGE1_IMAGE }, shortImage(doc.STAGE1_IMAGE)) : faint('none')),
+        kv('Stage 2', doc.STAGE2_IMAGE ? h('span', { class: 'mono', title: doc.STAGE2_IMAGE }, shortImage(doc.STAGE2_IMAGE)) : faint('none')),
+        kv('Transition', doc.TRANSITION || faint('switchroot')),
+        kv('Stage 0 runs', scripts('STAGE0_SCRIPTS').join(', ') || faint('no script')),
+        kv('Stage 2 gets', scripts('STAGE2_SCRIPTS').join(', ') || faint('no script'))),
+      problemsOf(doc).map(p => h('span', { class: 'tag warn lines' }, p)),
+      h('div', { class: 'btns' }, link('#/definitions/' + name, 'Open', 'btn sm')));
   };
-  dlg.showModal();
+  const node = h('div', {}, h('div', { class: 'head' }, h('div', {}, h('h1', { tabindex: -1 }, 'Definitions'),
+    h('p', {}, 'A definition says which two images a kind of machine gets. A machine takes the one its group tag names, and ', code('default'), ' for every key that is not set there.')),
+    h('div', { class: 'btns' }, link('#/new-definition', 'New definition', 'btn pri'))),
+    h('ul', { class: 'cards', style: 'list-style:none' }, names.map((n, i) => card(n, docs[i]))));
+  return { title: 'Definitions', crumbs: [['Definitions']], node };
 }
 
-async function showDefinitions() {
-  stopMachinePoll();
-  setNav('definitions');
-  setCrumbs([{ label: 'Definitions' }]);
-  const main = $('#main');
-  clear(main);
-  main.appendChild(el('h1', '', 'Definitions'));
-  const names = await apiJSON('definitions');
-  const cards = el('div', 'cards');
-  (names || []).forEach((name) => {
-    const card = el('article', 'card');
-    const h2 = el('h2');
-    const a = el('a', '', name);
-    a.href = '#/definitions/' + encodeURIComponent(name);
-    h2.appendChild(a);
-    card.appendChild(h2);
-    cards.appendChild(card);
-  });
-  main.appendChild(cards);
-  const b = el('button', 'btn pri', 'New definition');
-  b.onclick = () => newDefinition();
-  main.appendChild(b);
+// definitionForm is the form of a definition: the two images, the transition and the two lists of scripts.
+// It gives the node and the keys as they stand. A key that is empty is removed.
+function definitionForm(doc, file, scripts) {
+  const mine = k => (doc && doc[k + '_FROM'] === file ? doc[k] : '');
+  const inherited = k => (doc && doc[k] && doc[k + '_FROM'] !== file ? `${doc[k]} (from ${doc[k + '_FROM']})` : 'not set');
+  const text = {};
+  const image = (k, title) => {
+    text[k] = h('input', { id: 'f-' + k, class: 'mono', value: mine(k), placeholder: inherited(k), autocomplete: 'off' });
+    return h('div', { class: 'field' }, h('label', { for: 'f-' + k }, title), text[k]);
+  };
+  const radios = ['', 'switchroot', 'kexec'].map(v => h('label', {}, h('input', { type: 'radio', name: 'TRANSITION', value: v, checked: v === mine('TRANSITION') }),
+    h('span', {}, v || 'Not set', h('span', { class: 'sub' },
+      { '': 'The machine uses what default says, and switchroot when nothing does.', switchroot: 'Stage 2 runs on the kernel of stage 1.', kexec: 'Stage 1 starts the kernel of stage 2.' }[v]))));
+  const picks = {};
+  const picker = (k, title) => {
+    const named = mine(k).split(',').filter(Boolean);
+    const all = [...new Set([...scripts, ...named])].sort();
+    const boxes = all.map(s => h('input', { type: 'checkbox', value: s, checked: named.includes(s), onchange: () => number() }));
+    const badges = all.map(s => h('span', { class: 'used' }));
+    const number = () => {
+      let n = 0;
+      boxes.forEach((b, i) => { badges[i].textContent = b.checked ? 'runs ' + ++n : ''; badges[i].hidden = !b.checked; });
+    };
+    picks[k] = boxes;
+    number();
+    return h('div', { class: 'field' }, h('div', { class: 'lab' }, title),
+      all.length ? h('div', { class: 'picks', role: 'group', 'aria-label': title }, all.map((s, i) => h('label', {}, boxes[i], h('span', { class: 'mono' }, s),
+        scripts.includes(s) ? null : h('span', { class: 'tag warn' }, 'missing'), badges[i]))) : h('p', { class: 'soft' }, 'The bucket has no script yet.'),
+      inherited(k) !== 'not set' ? h('span', { class: 'sub' }, 'Without a choice here: ' + inherited(k)) : null);
+  };
+  const node = h('div', { class: 'form' },
+    h('section', { class: 'sec' }, h('h2', {}, 'Images'), h('p', {}, 'Saving writes one file and reboots nothing. A machine gets new images at its next install.'),
+      h('div', { class: 'stack' }, image('STAGE1_IMAGE', 'Stage 1 image'), image('STAGE2_IMAGE', 'Stage 2 image'))),
+    h('section', { class: 'sec' }, h('h2', {}, 'Transition'), h('p', {}, 'How stage 1 enters stage 2. A change counts at the next reboot of every machine here.'),
+      h('fieldset', { class: 'radio' }, h('legend', { class: 'sr' }, 'Transition'), radios)),
+    h('section', { class: 'sec' }, h('h2', {}, 'Scripts'),
+      h('p', {}, 'They run as root, in the order of their names. Stage 0 runs the first list in place of its built-in steps. Stage 2 gets the second list at its next install.'),
+      h('div', { class: 'stack' }, picker('STAGE0_SCRIPTS', 'Stage 0 scripts'), picker('STAGE2_SCRIPTS', 'Stage 2 scripts'))));
+  const keys = () => {
+    const out = {};
+    for (const k of ['STAGE1_IMAGE', 'STAGE2_IMAGE']) out[k] = text[k].value.trim();
+    out.TRANSITION = $('input[name=TRANSITION]:checked', node).value;
+    for (const k of ['STAGE0_SCRIPTS', 'STAGE2_SCRIPTS']) out[k] = picks[k].filter(b => b.checked).map(b => b.value).join(',');
+    return out;
+  };
+  return { node, keys };
 }
 
-async function showDefinition(name) {
-  setNav('definitions');
-  setCrumbs([{ label: 'Definitions', href: '#/definitions' }, { label: name }]);
-  const main = $('#main');
-  clear(main);
-  const d = await apiJSON('definitions/' + encodeURIComponent(name));
-  main.appendChild(el('h1', '', name));
-  const pre = el('pre', '');
-  const lines = [];
-  Object.keys(d).sort().forEach((k) => {
-    if (k === 'INSTANCE_IDS') return;
-    lines.push(k + '=' + JSON.stringify(d[k]));
-  });
-  text(pre, lines.join('\n'));
-  main.appendChild(pre);
-  if (d.INSTANCE_IDS) {
-    const u = el('p', 'soft', 'Machines: ' + (d.INSTANCE_IDS || []).join(', '));
-    main.appendChild(u);
-  }
-  const del = el('button', 'btn bad', 'Delete');
-  del.onclick = async () => {
+async function definitionPage(name) {
+  const [doc, scripts, rows] = await Promise.all([api('GET', 'definitions/' + name), api('GET', 'scripts'), api('GET', 'instances')]);
+  const users = rows.filter(m => m.DEFINITION === name);
+  const file = `definitions/${name}/definition.env`;
+  const form = definitionForm(doc, file, scripts);
+  const result = h('div');
+  const save = async () => {
     try {
-      const j = await api('DELETE', 'definitions/' + encodeURIComponent(name));
-      toast(j.output || 'Deleted');
-      location.hash = '#/definitions';
-    } catch (e) { showErr(e); }
+      const r = await api('PUT', 'definitions/' + name, { keys: form.keys() }, { 'If-Match': doc.ETAG });
+      doc.ETAG = (await api('GET', 'definitions/' + name)).ETAG;
+      result.replaceChildren(note('ok', 'check', h('span', { class: 'lines' }, r.output)));
+    } catch (e) {
+      if (!(e instanceof ApiError)) throw e;
+      result.replaceChildren(e.status === 412
+        ? note('bad', 'error', h('span', { class: 'lines' }, 'Somebody changed this definition while you had it open. Nothing was written. ' + e.message + '\n'),
+          h('button', { class: 'btn sm', type: 'button', onclick: () => route() }, 'Load it again'))
+        : errorNote(e));
+    }
   };
-  main.appendChild(del);
-}
-
-async function newDefinition() {
-  const name = prompt('Definition name');
-  if (!name) return;
-  try {
-    const j = await api('POST', 'definitions/' + encodeURIComponent(name), {
-      keys: { STAGE1_IMAGE: '', STAGE2_IMAGE: '' },
-    });
-    toast(j.output || 'Created');
-    location.hash = '#/definitions/' + encodeURIComponent(name);
-  } catch (e) { showErr(e); }
-}
-
-async function showScripts() {
-  stopMachinePoll();
-  setNav('scripts');
-  setCrumbs([{ label: 'Scripts' }]);
-  const main = $('#main');
-  clear(main);
-  main.appendChild(el('h1', '', 'Scripts'));
-  const names = await apiJSON('scripts');
-  const ul = el('ul');
-  (names || []).forEach((n) => {
-    const li = el('li');
-    const a = el('a', 'mono', n);
-    a.href = '#/scripts/' + encodeURIComponent(n);
-    li.appendChild(a);
-    ul.appendChild(li);
+  const del = () => confirmThen(`Delete ${name}?`, [h('p', {}, 'This deletes ', code(`definitions/${name}/`), '.')], 'Delete ' + name, async () => {
+    toast((await api('DELETE', 'definitions/' + name)).output);
+    location.hash = '#/definitions';
   });
-  main.appendChild(ul);
+  const node = h('div', {},
+    h('div', { class: 'head' }, h('div', {}, h('h1', { tabindex: -1 }, name), h('div', { class: 'meta' }, h('span', {}, plural(users.length, 'machine') + ' use it'), code(file)))),
+    problemsOf(doc).map(p => note('bad', 'error', h('span', { class: 'lines' }, p))),
+    doc.WARNING ? note('warn', 'warn', h('span', { class: 'lines' }, doc.WARNING)) : null,
+    h('form', { onsubmit: e => { e.preventDefault(); save(); } }, form.node,
+      h('div', { class: 'save' }, h('span', { class: 'soft' }, 'The file is written over the version that you read.'), h('button', { class: 'btn pri', type: 'submit' }, 'Save the definition')), result),
+    h('section', { class: 'sec', id: 's-machines' }, h('h2', {}, 'Machines that use it'),
+      users.length ? h('table', { class: 'tbl' }, h('caption', { class: 'sr' }, 'Machines that use ' + name),
+        h('thead', {}, h('tr', {}, ['Machine', 'State', 'Pending file'].map(t => h('th', { scope: 'col' }, t)))),
+        h('tbody', {}, users.map(m => h('tr', {}, h('td', { 'data-l': 'Machine' }, link('#/machines/' + m.INSTANCE_ID, label(m), 'name')), h('td', { 'data-l': 'State' }, pill(m)),
+          h('td', { 'data-l': 'Pending file' }, filePills(m)))))) : h('p', {}, 'No machine uses this definition.')),
+    h('section', { class: 'sec', id: 's-delete' }, h('h2', {}, 'Delete'),
+      h('p', {}, users.length ? `${plural(users.length, 'machine uses', 'machines use')} this definition, so it cannot be deleted. Give them another one first.` : 'No machine uses this definition.'),
+      h('div', { class: 'btns' }, h('button', { class: 'btn bad', type: 'button', disabled: users.length > 0, onclick: del }, 'Delete ' + name))));
+  return { title: name, crumbs: [['Definitions', '#/definitions'], [name]], node };
 }
 
-async function showScript(name) {
-  setNav('scripts');
-  setCrumbs([{ label: 'Scripts', href: '#/scripts' }, { label: name }]);
-  const main = $('#main');
-  clear(main);
-  const j = await apiJSON('scripts/' + encodeURIComponent(name));
-  main.appendChild(el('h1', 'mono', name));
-  const pre = el('pre', '');
-  text(pre, j.body || '');
-  main.appendChild(pre);
-  if ((j.used_by || []).length) {
-    main.appendChild(el('p', 'soft', 'Named by: ' + j.used_by.join(', ')));
+async function newDefinitionPage() {
+  const scripts = await api('GET', 'scripts');
+  const form = definitionForm(null, '', scripts);
+  const nameInput = h('input', { id: 'dn', required: true, pattern: '[A-Za-z0-9][A-Za-z0-9._\\-]*', autocomplete: 'off' });
+  const result = h('div');
+  const create = async () => {
+    const keys = Object.fromEntries(Object.entries(form.keys()).filter(([, v]) => v));
+    try {
+      const r = await api('POST', 'definitions/' + nameInput.value.trim(), { keys });
+      toast(r.output);
+      location.hash = '#/definitions/' + nameInput.value.trim();
+    } catch (e) {
+      if (!(e instanceof ApiError)) throw e;
+      result.replaceChildren(errorNote(e));
+    }
+  };
+  const node = h('div', {}, h('div', { class: 'head' }, h('div', {}, h('h1', { tabindex: -1 }, 'New definition'),
+    h('p', {}, 'A machine uses it when its group tag has this name.'))),
+  h('form', { onsubmit: e => { e.preventDefault(); create(); } },
+    h('div', { class: 'form' }, h('div', { class: 'field', style: 'max-width:340px' }, h('label', { for: 'dn' }, 'Name'), nameInput,
+      h('span', { class: 'sub' }, 'Letters, digits, dot, dash and underscore.'))),
+    form.node, h('div', { class: 'save' }, h('span', { class: 'soft' }, 'Set at least one value.'), h('button', { class: 'btn pri', type: 'submit' }, 'Create the definition')), result));
+  return { title: 'New definition', crumbs: [['Definitions', '#/definitions'], ['New definition']], node };
+}
+
+/* ---------- Scripts ---------- */
+async function scriptsPage() {
+  const names = await api('GET', 'scripts');
+  counts.scripts = names.length;
+  drawNav();
+  const node = h('div', {}, h('div', { class: 'head' }, h('div', {}, h('h1', { tabindex: -1 }, 'Scripts'),
+    h('p', {}, 'Scripts in ', code('scripts/'), ' run as root. Stage 0 runs the ones that STAGE0_SCRIPTS names, in place of its built-in steps. Stage 2 gets the ones that STAGE2_SCRIPTS names.')),
+  h('div', { class: 'btns' }, link('#/new-script', 'Upload a script', 'btn pri'))),
+  names.length ? h('table', { class: 'tbl' }, h('caption', { class: 'sr' }, 'Scripts of the bucket'),
+    h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, 'Script'), h('td'))),
+    h('tbody', {}, names.map(n => h('tr', {}, h('td', {}, link('#/scripts/' + n, n, 'name')), h('td', { class: 'c-act' }, link('#/scripts/' + n, 'Open', 'btn sm')))))) :
+    h('p', { class: 'none' }, 'There are no scripts yet. Most definitions need none.'));
+  return { title: 'Scripts', crumbs: [['Scripts']], node };
+}
+
+// scriptEditor is a text area with a file picker. It gives the node and the text.
+function scriptEditor(body) {
+  const area = h('textarea', { id: 'script-body', class: 'editor', rows: 16, 'aria-label': 'The script' }, body);
+  const pick = h('input', { type: 'file', id: 'script-file', 'aria-label': 'Load a script from a file',
+    onchange: async e => { if (e.target.files[0]) area.value = await e.target.files[0].text(); } });
+  return { area, pick, node: h('div', { class: 'stack' }, h('div', { class: 'field' }, h('label', { for: 'script-body' }, 'Content'), area), h('div', { class: 'field' }, h('label', { for: 'script-file' }, 'Or load it from a file'), pick)) };
+}
+
+// putScript writes the script. A script that has other content needs "yes": the person sees the CLI's sentences first.
+async function putScript(name, body, etag) {
+  const headers = etag ? { 'If-Match': etag } : {};
+  try {
+    return await api('PUT', 'scripts/' + name, body, headers);
+  } catch (e) {
+    if (!(e instanceof ApiError) || e.status !== 409 || !e.needYes) throw e;
+    const go = await ask({ title: `Replace ${name}?`, parts: sentences(e), ok: 'Replace the script', danger: true });
+    return go ? api('PUT', `scripts/${name}?yes=true`, body, headers) : null;
   }
 }
 
-async function showCheck() {
-  stopMachinePoll();
-  setNav('check');
-  setCrumbs([{ label: 'Check' }]);
-  const main = $('#main');
-  clear(main);
-  const h = el('section', 'head');
-  h.appendChild(el('h1', '', 'Check'));
-  const again = el('button', 'btn pri', 'Run again');
-  again.onclick = () => showCheck();
-  h.appendChild(again);
-  main.appendChild(h);
-  const data = await apiJSON('check');
-  const findings = data.FINDINGS || [];
-  const ul = el('ul', 'finds');
-  findings.forEach((f) => {
-    const li = el('li', f.LEVEL === 'ERROR' ? 'e' : 'w');
-    li.appendChild(el('h2', '', f.LEVEL + ' ' + f.OBJECT));
-    li.appendChild(el('p', '', f.PROBLEM));
-    ul.appendChild(li);
+async function scriptPage(name) {
+  const s = await api('GET', 'scripts/' + name);
+  const editor = scriptEditor(s.body);
+  const result = h('div');
+  const save = async () => {
+    try {
+      const r = await putScript(name, editor.area.value, s.etag);
+      if (!r) return;
+      s.etag = (await api('GET', 'scripts/' + name)).etag;
+      result.replaceChildren(note('ok', 'check', h('span', { class: 'lines' }, r.output)));
+    } catch (e) {
+      if (!(e instanceof ApiError)) throw e;
+      result.replaceChildren(e.status === 412
+        ? note('bad', 'error', h('span', { class: 'lines' }, 'Somebody changed this script while you had it open. Nothing was written. ' + e.message + '\n'),
+          h('button', { class: 'btn sm', type: 'button', onclick: () => route() }, 'Load it again'))
+        : errorNote(e));
+    }
+  };
+  const del = () => confirmThen(`Delete ${name}?`, [h('p', {}, 'This deletes ', code('scripts/' + name), '.')], 'Delete ' + name, async () => {
+    toast((await api('DELETE', 'scripts/' + name)).output);
+    location.hash = '#/scripts';
   });
-  if (!findings.length) ul.appendChild(el('li', 'n', 'No errors or warnings'));
-  main.appendChild(ul);
+  const node = h('div', {}, h('div', { class: 'head' }, h('div', {}, h('h1', { tabindex: -1 }, name),
+    h('p', {}, 'It runs as root on the machines. Stage 0 runs a changed script from its next boot on. Stage 2 gets it at the next install of a machine.')),
+  h('div', { class: 'btns' }, h('button', { class: 'btn bad', type: 'button', onclick: del }, 'Delete'))),
+  h('section', { class: 'sec' }, h('h2', {}, 'Named by'),
+    s.used_by.length ? h('ul', { class: 'soft', style: 'margin-left:20px' }, s.used_by.map(u => h('li', {}, code(u)))) : h('p', {}, 'No file names this script, so it can be deleted.'),
+    s.broken ? note('warn', 'warn', h('span', { class: 'lines' }, 'These files cannot be read, and may name it too: ' + s.broken)) : null),
+  h('form', { onsubmit: e => { e.preventDefault(); save(); } }, h('section', { class: 'sec' }, h('h2', {}, 'Content'), editor.node),
+    h('div', { class: 'save' }, h('span', { class: 'soft' }, 'The file is written over the version that you read.'), h('button', { class: 'btn pri', type: 'submit' }, 'Save the script')), result));
+  return { title: name, crumbs: [['Scripts', '#/scripts'], [name]], node };
 }
 
-function route() {
-  const parts = (location.hash.slice(1) || '/machines').split('/').filter(Boolean);
-  if (parts[0] === 'machines' && parts[1]) return showMachine(parts[1]).catch(showErr);
-  if (parts[0] === 'definitions' && parts[1]) return showDefinition(decodeURIComponent(parts[1])).catch(showErr);
-  if (parts[0] === 'scripts' && parts[1]) return showScript(decodeURIComponent(parts[1])).catch(showErr);
-  if (parts[0] === 'definitions') return showDefinitions().catch(showErr);
-  if (parts[0] === 'scripts') return showScripts().catch(showErr);
-  if (parts[0] === 'check') return showCheck().catch(showErr);
-  return showMachines().catch(showErr);
-}
-
-function themeInit() {
-  const btn = $('#theme');
-  const sync = () => {
-    const dark = document.documentElement.dataset.theme !== 'light';
-    clear(btn);
-    btn.appendChild(icon(dark ? 'sun' : 'moon'));
+async function newScriptPage() {
+  const editor = scriptEditor('#!/bin/bash\nset -euo pipefail\n');
+  const name = h('input', { id: 'sn', required: true, pattern: '[A-Za-z0-9][A-Za-z0-9._\\-]*', autocomplete: 'off', placeholder: '10-mount-raid.sh' });
+  editor.pick.addEventListener('change', () => { if (!name.value && editor.pick.files[0]) name.value = editor.pick.files[0].name; });
+  const result = h('div');
+  const upload = async () => {
+    try {
+      const r = await putScript(name.value.trim(), editor.area.value);
+      if (!r) return;
+      toast(r.output);
+      location.hash = '#/scripts/' + name.value.trim();
+    } catch (e) {
+      if (!(e instanceof ApiError)) throw e;
+      result.replaceChildren(errorNote(e));
+    }
   };
-  try {
-    const t = localStorage.getItem('ui-theme');
-    if (t) document.documentElement.dataset.theme = t;
-  } catch { /* */ }
-  sync();
-  btn.onclick = () => {
-    const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
-    document.documentElement.dataset.theme = next;
-    try { localStorage.setItem('ui-theme', next); } catch { /* */ }
-    sync();
-  };
+  const node = h('div', {}, h('div', { class: 'head' }, h('div', {}, h('h1', { tabindex: -1 }, 'Upload a script'),
+    h('p', {}, 'It runs as root on the machines whose definition names it.'))),
+  h('form', { onsubmit: e => { e.preventDefault(); upload(); } }, h('div', { class: 'form' },
+    h('div', { class: 'field', style: 'max-width:340px' }, h('label', { for: 'sn' }, 'Name'), name), editor.node),
+  h('div', { class: 'save' }, h('span', { class: 'soft' }), h('button', { class: 'btn pri', type: 'submit' }, 'Upload the script')), result));
+  return { title: 'Upload a script', crumbs: [['Scripts', '#/scripts'], ['Upload a script']], node };
 }
 
-$('#skip').onclick = () => $('#main').focus();
-$('#menu').onclick = () => {
-  const side = $('#side');
-  const open = side.toggleAttribute('data-open');
-  $('#menu').setAttribute('aria-expanded', open ? 'true' : 'false');
+/* ---------- Check ---------- */
+async function checkPage() {
+  const r = await api('GET', 'check');
+  counts.check = r.FINDINGS.length;
+  drawNav();
+  const errors = r.FINDINGS.filter(f => f.LEVEL === 'ERROR').length;
+  const node = h('div', {}, h('div', { class: 'head' }, h('div', {}, h('h1', { tabindex: -1 }, 'Bucket check'),
+    h('p', {}, `${plural(errors, 'error')}, ${plural(r.FINDINGS.length - errors, 'warning')}. Checked ${plural(r.INSTANCES ?? 0, 'machine')} just now.`)),
+  h('div', { class: 'btns' }, h('button', { class: 'btn pri', type: 'button', onclick: () => route() }, 'Check again'))),
+  r.FINDINGS.length ? h('ul', { class: 'finds' }, r.FINDINGS.map(f => h('li', { class: f.LEVEL === 'ERROR' ? 'e' : 'w' }, icon(f.LEVEL === 'ERROR' ? 'error' : 'warn'),
+    h('div', {}, h('h2', {}, h('span', { class: 'sr' }, f.LEVEL === 'ERROR' ? 'Error: ' : 'Warning: '), f.OBJECT), h('p', { class: 'lines' }, f.PROBLEM))))) :
+    note('ok', 'check', 'No errors and no warnings.'));
+  return { title: 'Check', crumbs: [['Check']], node };
+}
+
+/* ---------- routes ---------- */
+const ROUTES = {
+  machines: (id, p) => (id ? machinePage(id) : machinesPage(id, p)),
+  definitions: name => (name ? definitionPage(name) : definitionsPage()),
+  scripts: name => (name ? scriptPage(name) : scriptsPage()),
+  'new-definition': newDefinitionPage,
+  'new-script': newScriptPage,
+  check: checkPage,
 };
 
-buildNav();
-themeInit();
-window.addEventListener('hashchange', route);
-refreshBucket().then(route).catch((e) => {
+let generation = 0;
+
+async function route() {
+  stopWatch();
+  const mine = ++generation;
+  const [path, query] = (location.hash.replace(/^#\/?/, '') || 'machines').split('?');
+  const [page, name] = path.split('/').map(decodeURIComponent);
+  markNav();
+  $('#side').removeAttribute('data-open');
   const main = $('#main');
-  clear(main);
-  main.appendChild(el('p', 'panel said is-needs', e.message || String(e)));
-});
+  try {
+    if (!ROUTES[page]) throw new Error(`There is no page ${path}.`);
+    const p = await ROUTES[page](name, new URLSearchParams(query || ''));
+    if (mine !== generation) return;
+    read();
+    document.title = p.title + ' - ec2-install-boot';
+    setCrumbs(p.crumbs);
+    main.replaceChildren(p.node);
+    if (p.after) p.after();
+    window.scrollTo(0, 0);
+  } catch (e) {
+    if (mine !== generation) return;
+    setCrumbs([['Error']]);
+    main.replaceChildren(h('h1', {}, 'This page did not load'), errorNote(e), h('p', {}, h('button', { class: 'btn', type: 'button', onclick: () => route() }, 'Try again')));
+  }
+}
+
+function start() {
+  const setTheme = t => {
+    document.documentElement.dataset.theme = t;
+    const dark = t !== 'light';
+    $('#theme').replaceChildren(icon(dark ? 'sun' : 'moon'), h('span', { class: 'sr' }, dark ? 'Use the light theme' : 'Use the dark theme'));
+  };
+  setTheme(document.documentElement.dataset.theme);
+  $('#theme').addEventListener('click', () => {
+    const t = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+    setTheme(t);
+    try { localStorage.setItem('ec2-install-boot-theme', t); } catch { /* storage is off: the choice stays for this page */ }
+  });
+  $('#menu').addEventListener('click', () => $('#side').toggleAttribute('data-open'));
+  $('#skip').addEventListener('click', () => $('#main').focus());
+  window.addEventListener('hashchange', route);
+  api('GET', 'bucket').then(b => {
+    $('#bucket-name').textContent = b.name;
+    $('#bucket-region').textContent = b.region;
+  }, e => toast(e.message));
+  drawNav();
+  route();
+  loadCounts();
+}
+
+start();

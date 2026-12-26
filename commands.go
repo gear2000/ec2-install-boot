@@ -280,6 +280,15 @@ func dispatch(args []string, out io.Writer) error {
 	return nil
 }
 
+// refusal is a command that stopped before it wrote what it was asked to. yes says that --yes goes on
+// in spite of it. A failure of AWS or a bad value is no refusal.
+type refusal struct {
+	msg string
+	yes bool
+}
+
+func (r refusal) Error() string { return r.msg }
+
 // field is one named value of the output. The value nil means that it could not be read: the text says
 // so, and the JSON has null.
 type field struct {

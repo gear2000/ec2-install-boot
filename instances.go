@@ -252,7 +252,7 @@ func safer(name string, set bool) func(context.Context, *call) error {
 			}
 		}
 		if noEffect {
-			return errors.New("the files are written, but not every instance reads them. Nothing was rebooted")
+			return refusal{msg: "the files are written, but not every instance reads them. Nothing was rebooted"}
 		}
 		if !c.reboot {
 			return nil
@@ -261,7 +261,7 @@ func safer(name string, set bool) func(context.Context, *call) error {
 			why = append(why, fmt.Sprintf("it would reboot %d instances", len(machines)))
 		}
 		if why != nil {
-			return fmt.Errorf("the files are written, but nothing was rebooted: %s.\nTo reboot after a warning: %s --yes", strings.Join(why, "; "), c.typed)
+			return refusal{yes: true, msg: fmt.Sprintf("the files are written, but nothing was rebooted: %s.\nTo reboot after a warning: %s --yes", strings.Join(why, "; "), c.typed)}
 		}
 		if err := c.reboot1by1(ctx, machines, func(machine) error { return nil }, done); err != nil {
 			return err
@@ -369,7 +369,7 @@ func riskier(name string, set bool) func(context.Context, *call) error {
 			machines[i] = after
 		}
 		if refused != nil {
-			return fmt.Errorf("nothing was written:\n%s", strings.Join(refused, "\n"))
+			return refusal{msg: "nothing was written:\n" + strings.Join(refused, "\n")}
 		}
 		if len(machines) > 1 && (c.reboot || name == "install") {
 			cautions = append(cautions, fmt.Sprintf("this is for %d instances", len(machines)))
@@ -383,7 +383,7 @@ func riskier(name string, set bool) func(context.Context, *call) error {
 			if err := c.printTable(rows); err != nil {
 				return err
 			}
-			return fmt.Errorf("nothing was written:\n%s\nTo go on: %s --yes", strings.Join(cautions, "\n"), c.typed)
+			return refusal{yes: true, msg: fmt.Sprintf("nothing was written:\n%s\nTo go on: %s --yes", strings.Join(cautions, "\n"), c.typed)}
 		}
 		done := name + " is set"
 		if !set {
@@ -459,7 +459,7 @@ func instanceForget(ctx context.Context, c *call) error {
 	}
 	for _, m := range machines {
 		if m.known && m.live() && m.instance.bucket == c.name && (m.hold || m.install) {
-			return fmt.Errorf("nothing was deleted: %s is %s and has hold or install. Run clear-install and clear-hold first", m.label(), m.state)
+			return refusal{msg: fmt.Sprintf("nothing was deleted: %s is %s and has hold or install. Run clear-install and clear-hold first", m.label(), m.state)}
 		}
 	}
 	for _, m := range machines {
