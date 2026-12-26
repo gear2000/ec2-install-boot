@@ -163,7 +163,7 @@ async function waitForServer() {
     await open('#/machines/' + DB1, 'db-01');
     await page.getByRole('button', { name: 'Install', exact: true }).click();
     await dialog.getByRole('button', { name: 'Wipe disk 1, install and reboot' }).waitFor();
-    await dialog.getByText('The wipe comes at the next boot').waitFor();
+    await dialog.getByText('The next boot wipes disk 1').waitFor();
     same(await onlyOff('button[data-act]'), true, 'the action buttons are off while the dialog is open');
     same(sent, 0, 'requests before the confirm');
     same(await dialog.locator('input[type=checkbox]').count(), 1, 'only the reboot box');

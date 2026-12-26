@@ -402,8 +402,8 @@ where the machine is and what its next boot does.
 ## The UI
 
 > [!WARNING]
-> The UI and its API are a starter. They are tested in a browser against a fake AWS, not on real machines, and are not fully
-> vetted. Try them in a test account first. An install wipes disk 1.
+> The UI and its API are experimental. We provide them as a starter. They are tested in a browser against a fake AWS, not on
+> real machines, and are not fully vetted. Try them in a test account first. An install wipes disk 1.
 
 `ec2-install-boot ui --bucket BUCKET` serves a web page and a JSON API for what the commands do. It listens on
 `127.0.0.1:8484` and nowhere else, and uses your AWS credentials for the bucket. There is no login.

@@ -131,7 +131,7 @@ async function waitForServer() {
     await button('Install').click();
     has(await dialog.innerText(), 'story-01', 'story 3: the question names the machine');
     has(await dialog.innerText(), m1, 'story 3: the question has the id');
-    has(await dialog.innerText(), 'what is on disk 1 is lost', 'story 3: the question says what is lost');
+    has(await dialog.innerText(), 'What is on disk 1 is lost', 'story 3: the question says what is lost');
     await dialog.getByRole('button', { name: 'Cancel' }).click();
     same(await calls(), [], 'story 3: cancel makes no call');
     same(await keys('instances/' + m1 + '/'), [`instances/${m1}/definition.env`, `instances/${m1}/report`], 'story 3: cancel changes no file');

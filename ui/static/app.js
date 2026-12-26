@@ -203,7 +203,7 @@ function bar(rows) {
 // to reboot now. reboots: the action is a reboot.
 const VERBS = {
   install: { title: 'Install', ok: reboot => (reboot ? 'Wipe disk 1, install and reboot' : 'Set install'), box: true, danger: true,
-    text: 'The wipe comes at the next boot of the machine, not now. It installs stage 1 and stage 2, and what is on disk 1 is lost.' },
+    text: 'The next boot wipes disk 1 and installs stage 1 and stage 2. What is on disk 1 is lost.' },
   reboot: { title: 'Reboot', ok: 'Reboot', reboots: true },
   hold: { title: 'Hold', ok: 'Hold', box: true, text: 'The next boot stays in stage 0, with SSM, and touches no disk.' },
   local: { title: 'Boot local', ok: 'Boot local', box: true, text: 'The next boots boot stage 2, also with install there.' },
