@@ -257,17 +257,17 @@ image and sends no data leaves the old system on it.
 
 Stage 0 and stage 1 take the time from the Amazon Time Sync Service at `169.254.169.123`.
 
-## Stage 1 images
+## Stage 1 and stage 2 images
 
 The boot image repositories publish a stage 1 and a stage 2 tag for every build, as `<tag>-stage1` and
 `<tag>-stage2`, from the same CI run, so the pair has the same kernel. The short tag without a suffix is
 the same image as `<tag>-stage2`. See [Own images](docs/own-images.md) to build your own pair.
 
-| Stage 2 | Stage 1 |
+| Stage 1 | Stage 2 |
 |---|---|
-| `docker.io/config0/ec2-boot-image-ubuntu:latest-stage2`, `:<commit>-stage2`, `26.04-stage2` | `:latest-stage1`, `:<commit>-stage1`, `26.04-stage1` |
-| `docker.io/config0/ec2-boot-image-rocky:10-stage2`, `:<commit>-10-stage2` | `:10-stage1`, `:<commit>-10-stage1` |
-| `docker.io/config0/ec2-boot-image-rocky:9-stage2`, `:<commit>-9-stage2` | `:9-stage1`, `:<commit>-9-stage1` |
+| `docker.io/config0/ec2-boot-image-ubuntu:latest-stage1`, `:<commit>-stage1`, `:26.04-stage1` | `:latest-stage2`, `:<commit>-stage2`, `:26.04-stage2` |
+| `docker.io/config0/ec2-boot-image-rocky:10-stage1`, `:<commit>-10-stage1` | `:10-stage2`, `:<commit>-10-stage2` |
+| `docker.io/config0/ec2-boot-image-rocky:9-stage1`, `:<commit>-9-stage1` | `:9-stage2`, `:<commit>-9-stage2` |
 
 Use a pair of commit tags in `definition.env`: moving tags such as `latest` and `10` change.
 
@@ -534,7 +534,7 @@ task ami
 another: `DISK=docker.io/config0/ec2-install-boot:<commit>-disk` or the local build `DISK=out/disk.raw`. `NAME`
 (default `ec2-install-boot`) begins the AMI name and is the value of the tag `project`.
 
-The AMI is private, in the account and region of the credentials. Packer starts a `t3.micro` Ubuntu instance
+The AMI is private, in the account and region of the credentials. The region needs a default VPC. Every run makes a new AMI and its snapshot, and they stay until you delete them. Packer starts a `t3.micro` Ubuntu instance
 with SSH open to the public IP of this machine only. It writes `disk.raw` onto a new 2 GB volume, registers the
 snapshot of that volume, and deletes the instance, its key pair and its security group. The AMI is x86_64,
 HVM, with ENA and boot mode `legacy-bios`. Its disks are deleted when the instance terminates:
@@ -555,7 +555,7 @@ Copy [examples/ami](examples/ami/) into your AMI repository (the workflow, `poli
 4. Set the repository variable `AWS_ROLE_ARN` to that role.
 5. Run the workflow manually, pick the region, and leave the default ec2-install-boot commit or set another `<commit>-disk` tag.
 
-The sample workflow has not been run from GitHub Actions. The build workflow of this repository does not make an AMI.
+The rights in `policy.json` were tried with a temporary session limited to exactly that policy, running `task ami` in one region. The sample workflow itself has not run on GitHub. The build workflow of this repository does not make an AMI.
 
 ## Proven and not proven
 

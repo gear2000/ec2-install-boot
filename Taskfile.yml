@@ -151,14 +151,16 @@ tasks:
   example:
     desc: Build examples/own-image with the stage 1 recipe of this checkout, and check the kernel
     cmds:
+      - mkdir -p out
       - docker build --target base -t own-example-base examples/own-image
       - docker build --target stage1 --build-arg STAGE1_BASE=own-example-base -t own-example-stage1 .
       - docker build --target stage2 -t own-example-stage2 examples/own-image
+      - docker rm -f own-example-stage1 > /dev/null 2>&1; docker create --name own-example-stage1 own-example-stage1 x
+      - docker cp own-example-stage1:/stage1.sha256 out/own-example-stage1.sha256 && docker rm own-example-stage1
       - >-
-        docker tag own-example-stage1 my-own-boot-image-stage1 &&
-        docker tag own-example-stage2 my-own-boot-image-stage2 &&
-        img=$(docker build -q -f examples/own-image/Dockerfile.paircheck examples/own-image) &&
-        docker run --rm "$img"
+        from_stage1=$(awk '$2 == "stage1-vmlinuz" {print $1}' out/own-example-stage1.sha256) &&
+        from_stage2=$(docker run --rm --entrypoint sh own-example-stage2 -c 'sha256sum /boot/vmlinuz-*' | awk '{print $1}') &&
+        [ "$from_stage1" = "$from_stage2" ] && echo "PASS: stage 1 and stage 2 have the same kernel"
 
   push:
     desc: Push the OCI image, the boot files as the tag "disk", and the CLI as the tag "cli". Needs a docker login to Docker Hub

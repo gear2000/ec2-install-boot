@@ -11,19 +11,30 @@ Your repository (one CI run)
 └─ stage 2       full OS on disk 1 (FROM base, plus your packages and units)
 ```
 
-Stage 0 on the AMI writes the stage 1 files to disk 0 and unpacks stage 2 onto disk 1. Stage 1 switches root into stage 2 on the kernel of stage 1. If the kernels differ, switch root fails unless you set `TRANSITION=kexec`.
+Stage 0 on the AMI writes the stage 1 files to disk 0 and unpacks stage 2 onto disk 1. Stage 1 switches root into stage 2 and keeps running the kernel of stage 1. Nothing fails when the kernels differ: stage 2 then runs on the kernel of stage 1, and stage 1 copies its own modules to disk 1 when stage 2 has none for that kernel. Stage 2 never gets its own kernel unless you set `TRANSITION=kexec`. Build both from the same `base` in one CI run, so that this never happens.
 
 Stage 1 is built from `base`, not from the finished stage 2 image. The recipe packs the whole root filesystem into the initramfs. Software you add for stage 2 would therefore land in RAM and on the 2 GB boot disk, not only on disk 1.
 
 ## The usual way
 
 1. Copy [examples/own-image](../examples/own-image/) into the root of a new empty repository.
-2. Add `DOCKERHUB_TOKEN` (or your registry secret) to the repository secrets and set `IMAGE` and `DOCKER_USER` in the workflow `env` block.
-3. Edit the `base` target in the `Dockerfile`: change the `FROM` line to the boot image you want, and add kernel changes only if you need them.
-4. Edit the `stage2` target: add your packages, files and systemd units.
-5. Push to `main`. CI builds `base`, builds stage 1 from it with the ec2-install-boot recipe, builds stage 2, checks that the kernel matches, and pushes `<commit>-stage1` and `<commit>-stage2`.
+2. Add the secret `DOCKERHUB_TOKEN` (an access token of your registry) to the repository, and set `IMAGE`, `DOCKER_USER` and `RECIPE_COMMIT` in the `env` block at the top of `.github/workflows/build.yml`. `IMAGE` is a full name, such as `docker.io/YOUR_NAME/my-boot-image`.
+3. Edit the `Dockerfile`: change the `FROM` of `base` to the boot image you want, and put changes of the kernel there. Add your packages, files and units to `stage2`.
+4. Push to `main`.
 
-The moving tags are `<commit>-stage1` and `<commit>-stage2` for each push. Pin those commit tags in `definition.env`, not `latest`.
+The `Dockerfile` has two targets:
+
+```dockerfile
+FROM docker.io/config0/ec2-boot-image-rocky:<commit>-10 AS base
+# What changes the kernel goes here.
+
+FROM base AS stage2
+RUN dnf install -y --setopt=install_weak_deps=False jq && dnf clean all
+COPY own-image.service /etc/systemd/system/own-image.service
+RUN systemctl enable own-image.service
+```
+
+CI builds `base`, builds stage 1 from it with the recipe of ec2-install-boot, builds stage 2, stops if the kernels differ, logs in, and pushes two tags for the commit of your repository: `<commit>-stage1` and `<commit>-stage2`. A commit tag never moves. Each push makes a new pair, and a definition names the pair a machine uses (next section).
 
 ## Use the pair on a machine
 
@@ -40,26 +51,33 @@ ec2-install-boot instance install i-0abc123 --reboot
 
 Only Amazon ECR in the same AWS account as the instance is supported for private images. The instance role needs `ecr:GetAuthorizationToken`, `ecr:BatchGetImage` and `ecr:GetDownloadUrlForLayer` on the repository. See [IAM permissions](../README.md#iam-permissions) in the main README.
 
-In the sample workflow, change the `env` block and the push steps:
+Against the sample workflow, three things change:
+
+1. `IMAGE` names the ECR repository, which must exist: `ACCOUNT_ID.dkr.ecr.eu-west-1.amazonaws.com/my-boot-image`. `DOCKER_USER` and `DOCKERHUB_TOKEN` are not needed.
+2. The workflow gets AWS credentials with OIDC. Add `id-token: write` to `permissions`, and a step before the login:
 
 ```yaml
-env:
-  REGISTRY: 123456789012.dkr.ecr.eu-west-1.amazonaws.com
-  IMAGE: my-repository
+permissions:
+  contents: read
+  id-token: write
 ```
 
 ```yaml
-      - name: Log in to ECR
-        run: |
-          aws ecr get-login-password --region eu-west-1 | docker login --username AWS --password-stdin ${{ env.REGISTRY }}
-
-      - name: Push the pair
-        run: |
-          docker tag my-own-boot-image-stage1 ${{ env.REGISTRY }}:${{ github.sha }}-stage1
-          docker tag my-own-boot-image-stage2 ${{ env.REGISTRY }}:${{ github.sha }}-stage2
-          docker push ${{ env.REGISTRY }}:${{ github.sha }}-stage1
-          docker push ${{ env.REGISTRY }}:${{ github.sha }}-stage2
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: eu-west-1
 ```
+
+   The role needs `ecr:GetAuthorizationToken`, and `ecr:BatchCheckLayerAvailability`, `ecr:InitiateLayerUpload`, `ecr:UploadLayerPart`, `ecr:CompleteLayerUpload` and `ecr:PutImage` on the repository. [examples/ami/trust.json](../examples/ami/trust.json) is a trust policy for such a role.
+3. The step "Log in" becomes the ECR login:
+
+```yaml
+      - name: Log in
+        run: aws ecr get-login-password --region eu-west-1 | docker login --username AWS --password-stdin "${IMAGE%%/*}"
+```
+
+The push step stays as it is.
 
 The instance role still needs the ECR rights on that repository.
 

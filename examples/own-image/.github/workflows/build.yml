@@ -9,11 +9,12 @@ permissions:
   contents: read
 
 env:
-  REGISTRY: docker.io
-  IMAGE: config0/my-own-boot-image
-  DOCKER_USER: config0
-  DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-  EC2_INSTALL_BOOT_COMMIT: 08059e65082a1d6aea288af96712983f9cd757c9
+  # The full name of your image, with the registry: docker.io/YOUR_NAME/my-boot-image
+  IMAGE: docker.io/YOUR_NAME/my-boot-image
+  DOCKER_USER: YOUR_NAME
+  # The commit of the stage 1 recipe in gear2000/ec2-install-boot.
+  RECIPE_COMMIT: 08059e65082a1d6aea288af96712983f9cd757c9
+  TAG: ${{ github.sha }}
 
 jobs:
   build:
@@ -21,16 +22,37 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install task
-        run: sudo snap install task --classic
+      - name: Build base
+        run: docker build --target base -t base .
 
-      - name: Build base, stage 1 and stage 2, and check the kernel
-        env:
-          TAG: ${{ github.sha }}
-        run: task build test
+      - name: Build stage 1 from base with the recipe
+        run: >-
+          docker build --target stage1 --build-arg STAGE1_BASE=base -t stage1
+          "https://github.com/gear2000/ec2-install-boot.git#$RECIPE_COMMIT"
 
-      - name: Push the pair
-        if: github.ref == 'refs/heads/main'
+      - name: Build stage 2
+        run: docker build --target stage2 -t stage2 .
+
+      - name: Compare the kernels
+        run: |
+          docker create --name stage1 stage1 x
+          docker cp stage1:/stage1.sha256 stage1.sha256
+          from_stage1=$(awk '$2 == "stage1-vmlinuz" {print $1}' stage1.sha256)
+          from_stage2=$(docker run --rm --entrypoint sh stage2 -c 'sha256sum /boot/vmlinuz-*' | awk '{print $1}')
+          if [ "$from_stage1" != "$from_stage2" ]; then
+            echo "FAIL: stage 1 and stage 2 have different kernels" >&2
+            exit 1
+          fi
+          echo "PASS: stage 1 and stage 2 have the same kernel"
+
+      - name: Log in
         env:
-          TAG: ${{ github.sha }}
-        run: task push
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: echo "$DOCKERHUB_TOKEN" | docker login --username "$DOCKER_USER" --password-stdin "${IMAGE%%/*}"
+
+      - name: Push both tags
+        run: |
+          docker tag stage1 "$IMAGE:$TAG-stage1"
+          docker tag stage2 "$IMAGE:$TAG-stage2"
+          docker push "$IMAGE:$TAG-stage1"
+          docker push "$IMAGE:$TAG-stage2"
