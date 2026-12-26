@@ -507,7 +507,7 @@ task build   # writes out/vmlinuz, out/initrd.img, out/disk.raw (stage 0 and the
 task test    # runs the unit tests, tries the image of the CLI, then boots disk.raw in QEMU through the
              # three stages, with a fake of the metadata service, S3, EC2 and SSM, and a registry
 task unit    # the unit tests: every command of the CLI against that same fake
-task ui-demo # the UI on 127.0.0.1:8484 against that fake, with sample machines. It needs port 443, for a fake of Docker Hub
+task ui-demo # the UI on 127.0.0.1:8484 with sample machines. The fake AWS and Docker Hub run in the container
 task ui-test # clicks through the UI in Chromium, in Docker, against the demo, and writes pictures to out/ui
 task fmt     # formats the Go files with gofmt
 task qemu CASES="2 11"     # only some of the QEMU cases, by number (see test/boot.sh)

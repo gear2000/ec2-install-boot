@@ -281,6 +281,10 @@ async function machinesPage(_, params) {
   const rows = await api('GET', 'instances');
   counts.machines = rows.length;
   drawNav();
+  if (!rows.length) {
+    const node = h('div', {}, h('div', { class: 'head' }, h('h1', { tabindex: -1 }, 'Machines')), h('p', { class: 'none' }, 'No machines'));
+    return { title: 'Machines', crumbs: [['Machines']], node };
+  }
   const view = { state: params.get('state') || '', q: params.get('q') || '', def: params.get('def') || '', pending: params.get('pending') === '1' };
   const chosen = new Set();
   const defs = [...new Set(rows.map(m => m.DEFINITION).filter(Boolean))].sort();
@@ -319,8 +323,8 @@ async function machinesPage(_, params) {
     const pending = h('input', { type: 'checkbox', id: 'pending', checked: view.pending, onchange: e => { view.pending = e.target.checked; keep(); draw(false); } });
     if (chosen.size) {
       tools.replaceChildren(h('b', {}, plural(chosen.size, 'machine') + ' selected'),
-        h('div', { class: 'btns' }, ['install', 'hold', 'local', 'reboot'].map(v => h('button', { class: 'btn sm', type: 'button', onclick: () => doAll(v) }, { install: 'Install', hold: 'Hold', local: 'Boot local', reboot: 'Reboot' }[v])),
-          h('button', { class: 'btn sm bare', type: 'button', onclick: () => { chosen.clear(); draw(); } }, 'Clear the selection')));
+        h('div', { class: 'btns' }, ['hold', 'local', 'reboot', 'install'].map(v => h('button', { class: v === 'install' ? 'btn sm bad' : 'btn sm', type: 'button', onclick: () => doAll(v) }, VERBS[v].title)),
+          h('button', { class: 'btn sm bare', type: 'button', onclick: () => { chosen.clear(); draw(); all.focus(); } }, 'Clear the selection')));
     } else {
       tools.replaceChildren(h('div', { class: 'find' }, icon('search'), find), h('label', {}, h('span', { class: 'sr' }, 'Definition'), def),
         h('label', { class: 'box' }, pending, 'Only with a pending file'), h('span', { class: 'end', id: 'count' }));
@@ -331,15 +335,11 @@ async function machinesPage(_, params) {
   const draw = (full = true) => {
     if (full) drawTools();
     const list = shown();
-    const counted = {};
-    for (const m of rows) counted[stateOf(m).group] = (counted[stateOf(m).group] || 0) + 1;
-    chips.replaceChildren(...[['', 'All', rows.length], ...Object.entries(GROUPS).map(([g, t]) => [g, t, counted[g] || 0])].map(([g, t, n]) =>
-      h('button', { class: 'chip', type: 'button', 'aria-pressed': String(view.state === g), onclick: () => { view.state = g; keep(); draw(); } },
-        g && h('span', { class: 'dot ' + g }), t + ' ', h('b', {}, n))));
+    for (const chip of chips.children) chip.setAttribute('aria-pressed', String(view.state === chip.value));
     if ($('#count')) $('#count').textContent = list.length === rows.length ? '' : `${list.length} of ${rows.length} shown`;
     tbody.replaceChildren(...list.map(m => h('tr', {},
       h('td', { class: 'c-sel' }, h('input', { type: 'checkbox', 'aria-label': 'Select ' + label(m), checked: chosen.has(m.INSTANCE_ID),
-        onchange: e => { e.target.checked ? chosen.add(m.INSTANCE_ID) : chosen.delete(m.INSTANCE_ID); drawTools(); draw(false); } })),
+        onchange: e => { e.target.checked ? chosen.add(m.INSTANCE_ID) : chosen.delete(m.INSTANCE_ID); drawTools(); updateSelection(list); } })),
       h('td', { 'data-l': 'Machine' }, link('#/machines/' + m.INSTANCE_ID, label(m), 'name'), h('span', { class: 'sub mono' }, m.INSTANCE_ID)),
       h('td', { 'data-l': 'State' }, pill(m), problemsOf(m).map(p => h('span', { class: 'sub lines' }, p))),
       h('td', { 'data-l': 'Definition' }, m.DEFINITION ? link('#/definitions/' + m.DEFINITION, m.DEFINITION) : faint('not known')),
@@ -348,7 +348,11 @@ async function machinesPage(_, params) {
       h('td', { class: 'c-act' }, m.EC2_STATE === 'gone' ? h('button', { class: 'btn sm', type: 'button', onclick: async () => { if (await act('forget', [m.INSTANCE_ID])) route(); } }, 'Forget')
         : link('#/machines/' + m.INSTANCE_ID, 'Open', 'btn sm')))));
     if (!list.length) tbody.replaceChildren(h('tr', {}, h('td', { colSpan: 7, class: 'none' }, 'No machine matches.')));
+    updateSelection(list);
+  };
+  const updateSelection = list => {
     const on = list.filter(m => chosen.has(m.INSTANCE_ID)).length;
+    all.disabled = !list.length;
     all.checked = list.length > 0 && on === list.length;
     all.indeterminate = on > 0 && on < list.length;
   };
@@ -357,6 +361,15 @@ async function machinesPage(_, params) {
     draw();
   });
 
+  const counted = { '': rows.length };
+  for (const m of rows) {
+    const group = stateOf(m).group;
+    counted[group] = (counted[group] || 0) + 1;
+  }
+  for (const [g, text] of Object.entries({ '': 'All', ...GROUPS })) {
+    chips.append(h('button', { class: 'chip', type: 'button', value: g, onclick: () => { view.state = g; keep(); draw(false); } },
+      g && h('span', { class: 'dot ' + g }), text + ' ', h('b', {}, counted[g] || 0)));
+  }
   const node = h('div', {},
     h('div', { class: 'head' }, h('div', {}, h('h1', { tabindex: -1 }, 'Machines'),
       h('p', {}, `Each of the ${rows.length} machines reads the bucket at every boot. To change one, set a file and reboot it.`))),
@@ -367,7 +380,7 @@ async function machinesPage(_, params) {
         h('p', { class: 'lines' }, problemsOf(m).join('\n') || (m.NOW === 'stage 0 stays' ? 'Stage 0 stays, and no hold is set. Open the machine to read its report.' : m.NOW))), link('#/machines/' + m.INSTANCE_ID, 'Open', 'btn sm')))))) : null,
     tools,
     h('table', { class: 'tbl', id: 'fleet' }, h('caption', { class: 'sr' }, 'Machines of the bucket ' + $('#bucket-name').textContent),
-      h('thead', {}, h('tr', {}, h('td', { class: 'c-sel' }, all), ['Machine', 'State', 'Definition', 'Pending file', 'Last seen'].map(t => h('th', { scope: 'col' }, t)), h('td'))), tbody));
+      h('thead', {}, h('tr', {}, h('td', { class: 'c-sel' }, h('label', { class: 'box' }, all, h('span', {}, 'Select all'))), ['Machine', 'State', 'Definition', 'Pending file', 'Last seen'].map(t => h('th', { scope: 'col' }, t)), h('td'))), tbody));
   return { title: 'Machines', crumbs: [['Machines']], node, after: () => draw() };
 }
 
@@ -423,7 +436,6 @@ const WHAT = {
   install: 'Stage 0 wipes disk 1 and installs both stages, then deletes this file.',
 };
 const UNDO = { hold: 'clear-hold', local: 'clear-local', install: 'clear-install' };
-const ACTION_BUTTON = { hold: ['hold', 'Hold'], local: ['local', 'Boot local'] };
 
 async function machinePage(id) {
   stopWatch();
@@ -454,7 +466,6 @@ async function actThenWatch(verb, m) {
 function paintMachine(m, watchState) {
   const files = filesOf(m);
   const id = m.INSTANCE_ID;
-  const own = `instances/${id}/definition.env`;
   const problems = problemsOf(m);
   const button = (verb, text, cls = '', disabled = false) => h('button', { class: 'btn ' + cls, type: 'button', disabled, onclick: () => actThenWatch(verb, m) }, text);
   const running = m.EC2_STATE === 'running';
@@ -463,6 +474,9 @@ function paintMachine(m, watchState) {
       h('button', { class: 'btn sm', type: 'button', onclick: () => route() }, 'Read it again')) : null;
   const factRow = (fact, value, from) => h('tr', {}, h('td', { 'data-l': 'Fact' }, h('b', {}, fact)), h('td', { class: 'wide full', 'data-l': 'Value' }, value), h('td', { 'data-l': 'Told by' }, from));
   const state = stateOf(m);
+  const primary = files.hold ? 'clear-hold' : files.local ? 'clear-local' : files.install ? 'clear-install'
+    : state.group === 'needs' || !running ? 'hold' : 'reboot';
+  const action = (verb, disabled) => button(verb, VERBS[verb].ok, verb === primary ? 'pri' : '', disabled);
 
   const values = h('table', { class: 'tbl mx' }, h('caption', { class: 'sr' }, 'The keys of the machine and the file that gives each'),
     h('thead', {}, h('tr', {}, ['Key', 'Value', 'Comes from'].map(t => h('th', { scope: 'col' }, t)))),
@@ -484,10 +498,10 @@ function paintMachine(m, watchState) {
       h('div', { class: 'meta' }, h('span', { class: 'mono' }, id),
         h('span', {}, 'Definition ', m.DEFINITION ? link('#/definitions/' + m.DEFINITION, m.DEFINITION) : 'not known'), h('span', {}, 'EC2: ' + m.EC2_STATE))),
       h('div', { class: 'btns' },
-        files.hold ? button('clear-hold', 'Clear hold', 'pri') : button('hold', 'Hold'),
-        files.local ? button('clear-local', 'Clear local') : button('local', 'Boot local'),
-        button('reboot', 'Reboot', '', !running),
-        files.install ? button('clear-install', 'Clear install', 'bad') : button('install', 'Install', state.group === 'needs' ? 'pri' : 'bad', !running || !!files.local))),
+        action(files.hold ? 'clear-hold' : 'hold'),
+        action(files.local ? 'clear-local' : 'local'),
+        action('reboot', !running),
+        files.install ? action('clear-install') : button('install', 'Install', 'bad', !running || !!files.local))),
     banner,
     files.local ? note('info', 'info', 'Install is off while ', code('local'), ' is set.') : null,
     problems.map(p => note('bad', 'error', h('span', { class: 'lines' }, p))),
@@ -496,9 +510,7 @@ function paintMachine(m, watchState) {
 
   const sections = [
     h('section', { class: 'sec', id: 's-now' }, h('h2', {}, 'Now'),
-      h('div', { class: 'said' + (state.group === 'needs' ? ' is-needs' : '') },
-        h('p', {}, m.NOW + (m.NOW_SINCE ? ', since ' + agoText(m.NOW_SINCE) : '')),
-        m.REPORT.length ? h('pre', { class: 'lines raw', 'aria-label': 'The report of stage 0' }, m.REPORT.join('\n')) : h('p', {}, 'The machine has written no report.')),
+      report(m, state),
       h('table', { class: 'tbl' }, h('caption', { class: 'sr' }, 'What is known about ' + label(m)),
         h('thead', {}, h('tr', {}, ['Fact', 'Value', 'Told by'].map(t => h('th', { scope: 'col' }, t)))),
         h('tbody', {},
@@ -508,17 +520,32 @@ function paintMachine(m, watchState) {
           factRow('Group tag', m.GROUP_ID ? code('ec2-install-boot-group-id = ' + m.GROUP_ID) : 'none, so it uses default', 'EC2')))),
     h('section', { class: 'sec', id: 's-next' }, h('h2', {}, 'Next boot'), h('p', {}, m.NEXT_BOOT)),
     h('section', { class: 'sec', id: 's-values' }, h('h2', {}, 'Values'),
-      h('p', {}, 'The machine looks up each key on its own. The first file that has the key gives it.'), values),
+      h('p', {}, 'The machine looks up each key on its own. The first file that has the key gives it.'), values, machineForm),
     h('section', { class: 'sec', id: 's-files' }, h('h2', {}, 'Files in S3'),
       h('p', {}, code(`instances/${id}/`), ' The order is always hold, local, install.'),
       h('table', { class: 'tbl' }, h('caption', { class: 'sr' }, 'Control files of ' + label(m)),
         h('thead', {}, h('tr', {}, ['File', 'Now', 'What it does'].map(t => h('th', { scope: 'col' }, t)), h('td'))), h('tbody', {}, FILES.map(fileRow)))),
-    h('section', { class: 'sec', id: 's-own' }, h('h2', {}, 'Values for this machine'),
-      h('p', {}, 'These win over the definition. Leave a field empty to use the value of the definition. Images count at the next install. The file is ', code(own), '.'),
-      machineForm),
   ];
-  const menu = sectionMenu([['s-now', 'Now'], ['s-next', 'Next boot'], ['s-values', 'Values'], ['s-files', 'Files in S3'], ['s-own', 'Values for this machine']]);
+  const menu = sectionMenu([['s-now', 'Now'], ['s-next', 'Next boot'], ['s-values', 'Values'], ['s-files', 'Files in S3']]);
   machineTop.replaceChildren(...[top, h('div', { class: 'detail' }, menu, h('div', {}, sections))].flat(Infinity).filter(Boolean));
+}
+
+// Stage 0 puts the reason just before its closing line on a failed boot.
+function report(m, state) {
+  const last = m.REPORT.at(-1);
+  let reason = last;
+  if (state.group === 'off') reason = 'EC2: ' + m.EC2_STATE;
+  else if (state.label === 'No answer') reason = 'SSM: ' + (m.SSM_LAST_PING ? agoText(m.SSM_LAST_PING) : m.SSM);
+  else if (m.NOW === 'has not reached stage 0 yet') reason = null;
+  else if (m.NOW === 'stage 0 stays' && /^(FAILED, staying|staying in stage 0\. A reboot)/.test(last)) reason = m.REPORT.at(-2) || last;
+  else if (m.NOW === 'left stage 0') reason = m.REPORT.find(line => line.startsWith('installed ')) || last;
+  const detail = ['left stage 0', 'has not reached stage 0 yet'].includes(m.NOW) ? m.NOW : '';
+  const when = m.NOW_SINCE ? agoText(m.NOW_SINCE) : '';
+  return h('div', { class: 'said' + (state.group === 'needs' ? ' is-needs' : '') },
+    h('div', { class: 'title' }, h('strong', {}, state.label),
+      h('span', { class: 'soft' }, [detail, when].filter(Boolean).join(' · '))),
+    reason && (m.REPORT.length !== 1 || reason !== last) && h('p', {}, reason),
+    m.REPORT.length ? h('pre', { class: 'lines raw', 'aria-label': 'The report of stage 0' }, m.REPORT.join('\n')) : h('p', {}, 'The machine has written no report.'));
 }
 
 // valuesForm is the form of the values of one machine. It sends the keys that changed, and an empty value removes a key.
@@ -552,9 +579,11 @@ function valuesForm(m, definitions) {
       result.replaceChildren(errorNote(e));
     }
   };
-  return h('form', { class: 'stack', onsubmit: e => { e.preventDefault(); save(); } },
-    h('div', { class: 'field', style: 'max-width:340px' }, h('label', { for: 'own-DEFINITION' }, 'DEFINITION'), def), keys.map(field),
-    h('div', { class: 'btns' }, h('button', { class: 'btn pri', type: 'submit' }, 'Save the values of this machine')), result);
+  return h('details', { id: 's-own' }, h('summary', { class: 'btn' }, 'Change for this machine'),
+    h('form', { class: 'stack', onsubmit: e => { e.preventDefault(); save(); } },
+      h('p', { class: 'soft' }, 'These win over the definition. Leave a field empty to use the value of the definition. Images count at the next install. The file is ', code(own), '.'),
+      h('div', { class: 'field' }, h('label', { for: 'own-DEFINITION' }, 'DEFINITION'), def), keys.map(field),
+      h('div', { class: 'btns' }, h('button', { class: 'btn pri', type: 'submit' }, 'Save the values of this machine')), result));
 }
 
 /* ---------- Definitions ---------- */
@@ -583,7 +612,7 @@ async function definitionsPage() {
   const node = h('div', {}, h('div', { class: 'head' }, h('div', {}, h('h1', { tabindex: -1 }, 'Definitions'),
     h('p', {}, 'A definition says which two images a kind of machine gets. A machine takes the one its group tag names, and ', code('default'), ' for every key that is not set there.')),
     h('div', { class: 'btns' }, link('#/new-definition', 'New definition', 'btn pri'))),
-    h('ul', { class: 'cards', style: 'list-style:none' }, names.map((n, i) => card(n, docs[i]))));
+    names.length ? h('ul', { class: 'cards' }, names.map((n, i) => card(n, docs[i]))) : h('p', { class: 'none' }, 'No definitions'));
   return { title: 'Definitions', crumbs: [['Definitions']], node };
 }
 
@@ -695,7 +724,7 @@ async function newDefinitionPage() {
   const node = h('div', {}, h('div', { class: 'head' }, h('div', {}, h('h1', { tabindex: -1 }, 'New definition'),
     h('p', {}, 'A machine uses it when its group tag has this name.'))),
   h('form', { onsubmit: e => { e.preventDefault(); create(); } },
-    h('div', { class: 'form' }, h('div', { class: 'field', style: 'max-width:340px' }, h('label', { for: 'dn' }, 'Name'), nameInput,
+    h('div', { class: 'form' }, h('div', { class: 'field' }, h('label', { for: 'dn' }, 'Name'), nameInput,
       h('span', { class: 'sub' }, 'Letters, digits, dot, dash and underscore.'))),
     form.node, h('div', { class: 'save' }, h('span', { class: 'soft' }, 'Set at least one value.'), h('button', { class: 'btn pri', type: 'submit' }, 'Create the definition')), result));
   return { title: 'New definition', crumbs: [['Definitions', '#/definitions'], ['New definition']], node };
@@ -794,7 +823,7 @@ async function newScriptPage() {
   const node = h('div', {}, h('div', { class: 'head' }, h('div', {}, h('h1', { tabindex: -1 }, 'Upload a script'),
     h('p', {}, 'It runs as root on the machines whose definition names it.'))),
   h('form', { onsubmit: e => { e.preventDefault(); upload(); } }, h('div', { class: 'form' },
-    h('div', { class: 'field', style: 'max-width:340px' }, h('label', { for: 'sn' }, 'Name'), name), editor.node),
+    h('div', { class: 'field' }, h('label', { for: 'sn' }, 'Name'), name), editor.node),
   h('div', { class: 'save' }, h('span', { class: 'soft' }), h('button', { class: 'btn pri', type: 'submit' }, 'Upload the script')), result));
   return { title: 'Upload a script', crumbs: [['Scripts', '#/scripts'], ['Upload a script']], node };
 }
@@ -832,7 +861,7 @@ async function route() {
   const [path, query] = (location.hash.replace(/^#\/?/, '') || 'machines').split('?');
   const [page, name] = path.split('/').map(decodeURIComponent);
   markNav();
-  $('#side').removeAttribute('data-open');
+  closeMenu();
   const main = $('#main');
   try {
     if (!ROUTES[page]) throw new Error(`There is no page ${path}.`);
@@ -851,6 +880,11 @@ async function route() {
   }
 }
 
+function closeMenu() {
+  $('#side').removeAttribute('data-open');
+  $('#menu').setAttribute('aria-expanded', 'false');
+}
+
 function start() {
   const setTheme = t => {
     document.documentElement.dataset.theme = t;
@@ -863,7 +897,25 @@ function start() {
     setTheme(t);
     try { localStorage.setItem('ec2-install-boot-theme', t); } catch { /* storage is off: the choice stays for this page */ }
   });
-  $('#menu').addEventListener('click', () => $('#side').toggleAttribute('data-open'));
+  const menu = $('#menu');
+  const side = $('#side');
+  menu.addEventListener('click', () => {
+    side.setAttribute('data-open', '');
+    menu.setAttribute('aria-expanded', 'true');
+    $('.brand').focus();
+  });
+  side.addEventListener('click', e => {
+    if (e.target.closest('a')) closeMenu();
+  });
+  side.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && side.hasAttribute('data-open')) {
+      closeMenu();
+      menu.focus();
+    }
+  });
+  side.addEventListener('focusout', e => {
+    if (!side.contains(e.relatedTarget)) closeMenu();
+  });
   $('#skip').addEventListener('click', () => $('#main').focus());
   window.addEventListener('hashchange', route);
   api('GET', 'bucket').then(b => {

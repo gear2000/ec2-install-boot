@@ -46,13 +46,13 @@ tasks:
     cmds:
       - docker build --build-arg COMMIT={{.COMMIT}} --target boot --output type=local,dest=out .
 
-  # The demo needs port 443 for the fake of Docker Hub, and index.docker.io must be 127.0.0.1 for the UI.
+  # The demo forwards port 8485 to the UI on its loopback address. Port 443 stays in the container.
   ui-demo:
-    desc: Start the UI on 127.0.0.1:8484 against fake AWS and a fake Docker Hub, with sample machines, definitions and scripts. It needs port 443
+    desc: Start the UI on 127.0.0.1:8484 against fake AWS and a fake Docker Hub, with sample machines, definitions and scripts
     deps: [ui-bin]
     cmds:
       - >-
-        docker run --rm --network host --add-host index.docker.io:127.0.0.1 -v "{{.ROOT_DIR}}/out:/out:ro"
+        docker run --rm -p 127.0.0.1:8484:8485 --add-host index.docker.io:127.0.0.1 -v "{{.ROOT_DIR}}/out:/out:ro"
         -v "{{.ROOT_DIR}}:/src:ro" -w /src golang:1.27 go run ./test/fake/ui_demo /out/ec2-install-boot
 
   # The browser shares the network of the demo, so that the UI is on its loopback address and port 443 is its own.

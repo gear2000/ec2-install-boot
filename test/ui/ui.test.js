@@ -72,6 +72,16 @@ async function waitForServer() {
     await page.locator('#theme').click();
     await shot('machines-light');
     await page.locator('#theme').click();
+    await page.setViewportSize({ width: 390, height: 844 });
+    same(await page.evaluate(() => document.documentElement.scrollWidth), 390, 'machines fit the phone');
+    await shot('machines-mobile');
+    await page.locator('#menu').click();
+    await page.locator('#side').waitFor();
+    await page.keyboard.press('Escape');
+    await page.locator('#side').waitFor({ state: 'hidden' });
+    await page.setViewportSize({ width: 1400, height: 900 });
+    await page.fill('#q', 'missing');
+    await page.locator('#rows .none').waitFor();
     await page.fill('#q', 'web');
     same(await page.locator('#rows tr').count(), 4, 'find');
     await page.fill('#q', '');
@@ -107,7 +117,12 @@ async function waitForServer() {
     await shot('script');
     await open('#/machines/' + WEB1, 'web-01');
     await page.locator('#s-own').waitFor();
+    same(await page.locator('#own-TRANSITION').isVisible(), false, 'machine form starts closed');
+    await page.locator('.said p', { hasText: 'rocky:9-stage2' }).waitFor();
     await shot('machine');
+    await page.locator('#theme').click();
+    await shot('machine-light');
+    await page.locator('#theme').click();
 
     // Hold, and clear hold, with the reads every 3 seconds
     await page.getByRole('button', { name: 'Hold', exact: true }).click();
@@ -179,9 +194,11 @@ async function waitForServer() {
     console.log('ok: refusal of a reboot');
 
     // The values of one machine
+    await page.getByText('Change for this machine').click();
     await page.locator('#own-TRANSITION').selectOption('kexec');
     await page.getByRole('button', { name: 'Save the values of this machine' }).click();
     await page.locator('#s-values tr', { hasText: 'TRANSITION' }).filter({ hasText: `instances/${WEB2}/definition.env` }).waitFor();
+    await page.getByText('Change for this machine').click();
     await page.locator('#own-TRANSITION').selectOption('');
     await page.getByRole('button', { name: 'Save the values of this machine' }).click();
     await page.locator('#s-values tr', { hasText: 'TRANSITION' }).filter({ hasText: '(the default)' }).waitFor();
@@ -214,7 +231,7 @@ async function waitForServer() {
     await open('#/new-definition', 'New definition');
     await page.fill('#dn', 'staging');
     await page.fill('#f-STAGE1_IMAGE', 'docker.io/config0/ec2-boot-image-rocky:10-stage1');
-    await page.fill('#f-STAGE2_IMAGE', 'docker.io/config0/ec2-boot-image-rocky:10');
+    await page.fill('#f-STAGE2_IMAGE', 'docker.io/config0/ec2-boot-image-rocky:10-stage2');
     await page.getByRole('group', { name: 'Stage 2 scripts' }).locator('input[value="30-agent.sh"]').check();
     await page.getByRole('button', { name: 'Create the definition' }).click();
     await page.locator('main h1', { hasText: 'staging' }).waitFor();
@@ -260,7 +277,9 @@ async function waitForServer() {
 
     // The machine that failed shows its report
     await open('#/machines/' + API1, 'api-01');
-    await page.getByText('stage 1 could not boot stage 2').waitFor();
+    await page.locator('.said p', { hasText: 'stage 1 could not boot stage 2' }).waitFor();
+    await page.locator('.said pre', { hasText: 'staying in stage 0' }).waitFor();
+    same(await page.locator('.head .btn.bad').innerText(), 'Install', 'install warns on a failed machine');
     console.log('ok: a failed machine');
   } catch (e) {
     problems.push(`the test stopped: ${e.stack}`);

@@ -25,6 +25,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -107,15 +109,18 @@ func main() {
 		check(os.Rename(name+".part", name))
 	}
 
-	images := []string{rocky + ":10-stage1", rocky + ":10", rocky + ":9-stage1", rocky + ":9", ubuntu + ":24.04-stage1", ubuntu + ":24.04"}
+	var images []string
+	for _, base := range []string{rocky + ":10", rocky + ":9", ubuntu + ":26.04"} {
+		images = append(images, base+"-stage1", base+"-stage2")
+	}
 	caFile := serveHub(tmp, images)
 
 	pair := func(base, tag string) string {
-		return "STAGE1_IMAGE=" + base + ":" + tag + "-stage1\nSTAGE2_IMAGE=" + base + ":" + tag + "\n"
+		return "STAGE1_IMAGE=" + base + ":" + tag + "-stage1\nSTAGE2_IMAGE=" + base + ":" + tag + "-stage2\n"
 	}
 	write("definitions/default/definition.env", pair(rocky, "10"), 48*time.Hour)
 	write("definitions/web/definition.env", pair(rocky, "9")+"STAGE2_SCRIPTS=10-hostname.sh,30-agent.sh\n", 26*time.Hour)
-	write("definitions/api/definition.env", pair(ubuntu, "24.04")+"TRANSITION=kexec\nSTAGE2_SCRIPTS=20-ssh-keys.sh\n", 5*time.Hour)
+	write("definitions/api/definition.env", pair(ubuntu, "26.04")+"TRANSITION=kexec\nSTAGE2_SCRIPTS=20-ssh-keys.sh\n", 5*time.Hour)
 	write("scripts/10-hostname.sh", "#!/bin/bash\nset -euo pipefail\n# Name the machine after its EC2 name tag.\ntoken=$(curl -fsS -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' http://169.254.169.254/latest/api/token)\nhostnamectl set-hostname \"$(curl -fsS -H \"X-aws-ec2-metadata-token: $token\" http://169.254.169.254/latest/meta-data/tags/instance/Name)\"\n", 30*time.Hour)
 	write("scripts/20-ssh-keys.sh", "#!/bin/bash\nset -euo pipefail\n# Let the operators in.\ninstall -d -m 700 /root/.ssh\nec2-install-boot self get keys/operators > /root/.ssh/authorized_keys\n", 6*time.Hour)
 	write("scripts/30-agent.sh", "#!/bin/bash\nset -euo pipefail\nsystemctl enable --now amazon-ssm-agent\n", 30*time.Hour)
@@ -131,7 +136,7 @@ func main() {
 	}
 	// What stage 0 logs for an install, in its order: the last lines of its service.
 	installed := func(base, tag string) []string {
-		one, two := base+":"+tag+"-stage1", base+":"+tag
+		one, two := base+":"+tag+"-stage1", base+":"+tag+"-stage2"
 		return []string{
 			"looking up " + one + " and " + two,
 			"writing the stage 1 files of " + one + " to disk 0",
@@ -150,12 +155,12 @@ func main() {
 	report(web2, "left", 26*time.Hour, installed(rocky, "9")...)
 	report(web3, "stays", 20*time.Minute, "hold is in S3: staying in stage 0. No disk is touched, and every other file in S3 is left as it is")
 	write("instances/"+web3+"/hold", "", 21*time.Minute)
-	report(web4, "runs", 90*time.Second, "looking up "+rocky+":9-stage1 and "+rocky+":9", "writing the stage 1 files of "+rocky+":9-stage1 to disk 0")
+	report(web4, "runs", 90*time.Second, installed(rocky, "9")[:2]...)
 	write("instances/"+web4+"/install", "", 3*time.Minute)
 	report(api1, "stays", 12*time.Minute,
 		"stage 1 could not boot stage 2: kernel panic - not syncing: VFS: Unable to mount root fs on unknown-block(259,2)",
 		"staying in stage 0. A reboot tries stage 1 again, and install in S3 installs both stages again")
-	report(api2, "left", 5*24*time.Hour, installed(ubuntu, "24.04")...)
+	report(api2, "left", 5*24*time.Hour, installed(ubuntu, "26.04")...)
 	report(db1, "left", 40*time.Hour, installed(rocky, "10")...)
 	write("instances/"+db1+"/definition.env", "TRANSITION=kexec\n", 40*time.Hour)
 
@@ -195,7 +200,7 @@ func main() {
 			case exists(id, "hold"):
 				report(id, "stays", 0, "hold is in S3: staying in stage 0. No disk is touched, and every other file in S3 is left as it is")
 			case exists(id, "install") && !exists(id, "local"):
-				report(id, "runs", 0, "looking up "+rocky+":10-stage1 and "+rocky+":10")
+				report(id, "runs", 0, installed(rocky, "10")[0])
 				time.Sleep(6 * time.Second)
 				check(os.Remove(filepath.Join(dir, "instances", id, "install")))
 				report(id, "left", 0, installed(rocky, "10")...)
@@ -215,6 +220,11 @@ func main() {
 		"SSL_CERT_FILE="+caFile,
 		"EC2_INSTALL_BOOT_BUCKET="+fakeaws.Bucket)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	// Keep the Host header so the UI checks it and the browser's origin.
+	proxy := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: "127.0.0.1:8484"})
+	go func() {
+		log.Fatal(http.ListenAndServe(":8485", proxy))
+	}()
 	fmt.Println("Open http://127.0.0.1:8484/")
 	check(cmd.Run())
 }
