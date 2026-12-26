@@ -240,11 +240,30 @@ func TestUIRefusals(t *testing.T) {
 		t.Errorf("need_yes for a machine that EC2 does not know: %s", r.body)
 	}
 
+	// A machine that is not running cannot be rebooted, with yes or without.
+	u.ok("instance clear-hold i-1")
+	r = u.want(u.call("POST", "/api/instances/hold", `{"ids":["i-3"],"reboot":true,"yes":true}`), http.StatusConflict, "i-3 is stopped")
+	if r.json()["need_yes"] == true {
+		t.Errorf("need_yes for a machine that is stopped: %s", r.body)
+	}
+	u.ok("instance clear-hold i-3")
+
+	// A pending install and no reboot: clear-hold is a warning, which yes passes.
+	u.ok("instance hold i-1")
+	u.ok("instance install i-1 --yes")
+	u.needsYes("/api/instances/clear-hold", `{"ids":["i-1"]}`, "a pending install", "would wipe disk 1")
+	u.want(u.call("POST", "/api/instances/clear-hold", `{"ids":["i-1"],"yes":true}`), 200, "hold is removed")
+	u.ok("instance clear-install i-1")
+	u.write("instances/i-1/hold", "")
+
 	// The definition and the scripts.
 	u.refusesOther("DELETE", "/api/definitions/default", "in use by", "i-1")
 	u.write("scripts/fix.sh", "#!/bin/sh\n")
 	u.write(defaultFile, "STAGE1_IMAGE="+u.one+"\nSTAGE2_IMAGE="+u.two+"\nSTAGE0_SCRIPTS=fix.sh\n")
 	u.refusesOther("DELETE", "/api/scripts/fix.sh", "is named by", defaultFile)
+	u.write("definitions/broken/definition.env", "TRANSITION=fly\n")
+	u.refusesOther("DELETE", "/api/scripts/fix.sh", "cannot be read", "definitions/broken/definition.env")
+	u.write("definitions/broken/definition.env", "")
 	r = u.want(u.call("PUT", "/api/scripts/fix.sh", "#!/bin/sh\necho 2\n"), http.StatusConflict, "has other content", "script set fix.sh FILE --yes")
 	if r.json()["need_yes"] != true {
 		t.Errorf("no need_yes: %s", r.body)

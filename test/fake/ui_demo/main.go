@@ -116,7 +116,7 @@ func main() {
 	write("definitions/default/definition.env", pair(rocky, "10"), 48*time.Hour)
 	write("definitions/web/definition.env", pair(rocky, "9")+"STAGE2_SCRIPTS=10-hostname.sh,30-agent.sh\n", 26*time.Hour)
 	write("definitions/api/definition.env", pair(ubuntu, "24.04")+"TRANSITION=kexec\nSTAGE2_SCRIPTS=20-ssh-keys.sh\n", 5*time.Hour)
-	write("scripts/10-hostname.sh", "#!/bin/bash\nset -euo pipefail\n# Name the machine after its EC2 name tag.\nhostnamectl set-hostname \"$(ec2-install-boot self get tag/Name)\"\n", 30*time.Hour)
+	write("scripts/10-hostname.sh", "#!/bin/bash\nset -euo pipefail\n# Name the machine after its EC2 name tag.\ntoken=$(curl -fsS -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' http://169.254.169.254/latest/api/token)\nhostnamectl set-hostname \"$(curl -fsS -H \"X-aws-ec2-metadata-token: $token\" http://169.254.169.254/latest/meta-data/tags/instance/Name)\"\n", 30*time.Hour)
 	write("scripts/20-ssh-keys.sh", "#!/bin/bash\nset -euo pipefail\n# Let the operators in.\ninstall -d -m 700 /root/.ssh\nec2-install-boot self get keys/operators > /root/.ssh/authorized_keys\n", 6*time.Hour)
 	write("scripts/30-agent.sh", "#!/bin/bash\nset -euo pipefail\nsystemctl enable --now amazon-ssm-agent\n", 30*time.Hour)
 	write("scratch/notes.txt", "to delete\n", 72*time.Hour)
@@ -129,31 +129,34 @@ func main() {
 		}
 		write("instances/"+id+"/report", text, ago)
 	}
-	installed := func(image string) []string {
+	// What stage 0 logs for an install, in its order: the last lines of its service.
+	installed := func(base, tag string) []string {
+		one, two := base+":"+tag+"-stage1", base+":"+tag
 		return []string{
-			"writing the stage 1 files of " + image + "-stage1 to disk 0",
-			"wrote the stage 1 files of " + image + "-stage1 to disk 0: stage1-vmlinuz 15M stage1-initrd.img 62M",
-			"installing " + image + " on /dev/nvme1n1",
-			"installed " + image + " on /dev/nvme1n1",
+			"looking up " + one + " and " + two,
+			"writing the stage 1 files of " + one + " to disk 0",
+			"wrote the stage 1 files of " + one + " to disk 0: /run/ec2-install-boot/disk0/stage1-initrd.img 62M /run/ec2-install-boot/disk0/stage1-vmlinuz 15M",
+			"installing " + two + " on /dev/nvme1n1",
+			"installed " + two + " on /dev/nvme1n1",
 			"deleted install in S3",
-			"install: rebooting into stage 1",
+			"both stages are installed: rebooting into stage 1",
 		}
 	}
 	const (
 		web1, web2, web3, web4 = "i-0a1b2c3d4e5f60718", "i-0b7e41c9a2d835f06", "i-04c9d8e17f6a2b350", "i-0e52f1a6b9c3d7480"
 		api1, api2, db1        = "i-09d3a7c5e1f8b2640", "i-03f6b8d2a4e917c5d", "i-0c18e5f3d7a9b4262"
 	)
-	report(web1, "left", 3*time.Hour, installed(rocky+":9")...)
-	report(web2, "left", 26*time.Hour, installed(rocky+":9")...)
+	report(web1, "left", 3*time.Hour, installed(rocky, "9")...)
+	report(web2, "left", 26*time.Hour, installed(rocky, "9")...)
 	report(web3, "stays", 20*time.Minute, "hold is in S3: staying in stage 0. No disk is touched, and every other file in S3 is left as it is")
 	write("instances/"+web3+"/hold", "", 21*time.Minute)
-	report(web4, "runs", 90*time.Second, "looking up "+rocky+":9-stage1 and "+rocky+":9", "installing "+rocky+":9 on /dev/nvme1n1")
+	report(web4, "runs", 90*time.Second, "looking up "+rocky+":9-stage1 and "+rocky+":9", "writing the stage 1 files of "+rocky+":9-stage1 to disk 0")
 	write("instances/"+web4+"/install", "", 3*time.Minute)
 	report(api1, "stays", 12*time.Minute,
 		"stage 1 could not boot stage 2: kernel panic - not syncing: VFS: Unable to mount root fs on unknown-block(259,2)",
 		"staying in stage 0. A reboot tries stage 1 again, and install in S3 installs both stages again")
-	report(api2, "left", 5*24*time.Hour, installed(ubuntu+":24.04")...)
-	report(db1, "left", 40*time.Hour, installed(rocky+":10")...)
+	report(api2, "left", 5*24*time.Hour, installed(ubuntu, "24.04")...)
+	report(db1, "left", 40*time.Hour, installed(rocky, "10")...)
 	write("instances/"+db1+"/definition.env", "TRANSITION=kexec\n", 40*time.Hour)
 
 	machine := func(name, group string, ping time.Duration) *fakeaws.Instance {
@@ -192,12 +195,12 @@ func main() {
 			case exists(id, "hold"):
 				report(id, "stays", 0, "hold is in S3: staying in stage 0. No disk is touched, and every other file in S3 is left as it is")
 			case exists(id, "install") && !exists(id, "local"):
-				report(id, "runs", 0, "looking up "+rocky+":10-stage1 and "+rocky+":10", "installing "+rocky+":10 on /dev/nvme1n1")
+				report(id, "runs", 0, "looking up "+rocky+":10-stage1 and "+rocky+":10")
 				time.Sleep(6 * time.Second)
 				check(os.Remove(filepath.Join(dir, "instances", id, "install")))
-				report(id, "left", 0, installed(rocky+":10")...)
+				report(id, "left", 0, installed(rocky, "10")...)
 			case lastWord(id) == "stays":
-				report(id, "left", 0, "disk 0 has stage 1: rebooting into stage 1")
+				report(id, "left", 0, "nothing is pending in S3: rebooting into stage 1")
 			}
 		}()
 	}

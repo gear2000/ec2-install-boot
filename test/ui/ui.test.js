@@ -44,14 +44,15 @@ async function waitForServer() {
   watch(page, 'page');
   // The pictures have no toast of an earlier step, and the bar of the form is in the page, not over it.
   const shot = async (name, fullPage = true) => {
-    await page.evaluate(() => document.querySelectorAll('.toast').forEach(t => t.remove()));
+    await page.evaluate(() => { document.querySelectorAll('.toast').forEach(t => t.remove()); window.scrollTo(0, 0); });
     const style = await page.addStyleTag({ content: '.save { position: static !important; }' });
     await page.screenshot({ path: `/shots/${name}.png`, fullPage });
     await style.evaluate(e => e.remove());
   };
-  const open = async hash => {
+  // open goes to a page and waits for its heading: a change of the hash alone does not reload the page.
+  const open = async (hash, heading) => {
     await page.goto(BASE + hash);
-    await page.locator('main h1').first().waitFor();
+    await page.locator('main h1', { hasText: heading }).first().waitFor();
   };
   const dialog = page.locator('#dlg');
   const settled = async (state, what) => {
@@ -62,7 +63,7 @@ async function waitForServer() {
 
   try {
     // Machines
-    await open('#/machines');
+    await open('#/machines', 'Machines');
     await page.locator('#rows tr').nth(6).waitFor();
     same(await page.locator('#rows tr').count(), 7, 'machines');
     same(await page.locator('#rows tr').first().locator('.name').innerText(), 'api-01', 'the machine with a problem is first');
@@ -86,7 +87,7 @@ async function waitForServer() {
     console.log('ok: machines');
 
     // Check: one finding
-    await open('#/check');
+    await open('#/check', 'Bucket check');
     await page.locator('.finds li').first().waitFor();
     same(await page.locator('.finds li').count(), 1, 'findings');
     await shot('check');
@@ -95,22 +96,27 @@ async function waitForServer() {
     console.log('ok: check');
 
     // The pages that are only read
-    await open('#/definitions');
+    await open('#/definitions', 'Definitions');
     await page.locator('.card').nth(2).waitFor();
     await shot('definitions');
-    await open('#/scripts');
+    await open('#/scripts', 'Scripts');
+    await page.locator('#main tbody tr').nth(2).waitFor();
     await shot('scripts');
-    await open('#/scripts/10-hostname.sh');
+    await open('#/scripts/10-hostname.sh', '10-hostname.sh');
     await page.locator('#script-body').waitFor();
     await shot('script');
-    await open('#/machines/' + WEB1);
+    await open('#/machines/' + WEB1, 'web-01');
+    await page.locator('#s-own').waitFor();
     await shot('machine');
 
     // Hold, and clear hold, with the reads every 3 seconds
     await page.getByRole('button', { name: 'Hold', exact: true }).click();
+    await dialog.getByText('touches no disk').waitFor();
+    await dialog.getByRole('button', { name: 'Hold', exact: true }).click();
     await page.locator('.note', { hasText: 'Reading again' }).waitFor();
     await settled('Holding', 'hold');
     await page.getByRole('button', { name: 'Clear hold', exact: true }).first().click();
+    await dialog.getByRole('button', { name: 'Clear hold', exact: true }).click();
     await settled('Stage 2', 'clear hold');
 
     // A plain reboot reads again too
@@ -122,7 +128,7 @@ async function waitForServer() {
     let sent = 0;
     const count = r => { if (r.url().includes('/api/instances/install')) sent++; };
     page.on('request', count);
-    await open('#/machines/' + DB1);
+    await open('#/machines/' + DB1, 'db-01');
     await page.getByRole('button', { name: 'Install', exact: true }).click();
     await dialog.getByRole('button', { name: 'Wipe disk 1 and install' }).waitFor();
     same(sent, 0, 'requests before the confirm');
@@ -137,7 +143,7 @@ async function waitForServer() {
     page.off('request', count);
 
     // Install of two machines: the API wants yes, and the dialog shows its sentences
-    await open('#/machines');
+    await open('#/machines', 'Machines');
     await page.locator(`input[aria-label="Select web-01"]`).check();
     await page.locator(`input[aria-label="Select web-02"]`).check();
     await page.getByRole('button', { name: 'Install', exact: true }).click();
@@ -147,8 +153,19 @@ async function waitForServer() {
     await dialog.getByRole('button', { name: 'Cancel' }).click();
     console.log('ok: install');
 
+    // Hold without a reboot: the file is written, and nothing reads again
+    await open('#/machines/' + WEB2, 'web-02');
+    await page.getByRole('button', { name: 'Hold', exact: true }).click();
+    await dialog.locator('input[type=checkbox]').uncheck();
+    await dialog.getByRole('button', { name: 'Hold', exact: true }).click();
+    await page.getByRole('button', { name: 'Clear hold', exact: true }).first().waitFor();
+    same(await page.locator('.note', { hasText: 'Reading again' }).count(), 0, 'no reads without a reboot');
+    await page.getByRole('button', { name: 'Clear hold', exact: true }).first().click();
+    await dialog.locator('input[type=checkbox]').uncheck();
+    await dialog.getByRole('button', { name: 'Clear hold', exact: true }).click();
+    await page.getByRole('button', { name: 'Hold', exact: true }).waitFor();
+
     // A reboot is refused while install is pending
-    await open('#/machines/' + WEB2);
     await page.getByRole('button', { name: 'Install', exact: true }).click();
     await dialog.locator('input[type=checkbox]').uncheck();
     await dialog.getByRole('button', { name: 'Wipe disk 1 and install' }).click();
@@ -171,7 +188,7 @@ async function waitForServer() {
     console.log('ok: values of a machine');
 
     // A definition: look, edit, save, a second save over the first, create, delete
-    await open('#/definitions/web');
+    await open('#/definitions/web', 'web');
     await page.locator('#f-STAGE1_IMAGE').waitFor();
     await shot('definition');
     await page.locator('input[name=TRANSITION][value=kexec]').check();
@@ -194,7 +211,7 @@ async function waitForServer() {
     await second.close();
     console.log('ok: definition and 412');
 
-    await open('#/new-definition');
+    await open('#/new-definition', 'New definition');
     await page.fill('#dn', 'staging');
     await page.fill('#f-STAGE1_IMAGE', 'docker.io/config0/ec2-boot-image-rocky:10-stage1');
     await page.fill('#f-STAGE2_IMAGE', 'docker.io/config0/ec2-boot-image-rocky:10');
@@ -209,11 +226,11 @@ async function waitForServer() {
     console.log('ok: create and delete a definition');
 
     // The delete of a definition in use is refused
-    await open('#/definitions/web');
+    await open('#/definitions/web', 'web');
     same(await page.getByRole('button', { name: 'Delete web' }).isDisabled(), true, 'delete of a definition in use');
 
     // A script: upload with a file, edit, delete; the refusal names the definition
-    await open('#/new-script');
+    await open('#/new-script', 'Upload a script');
     await page.setInputFiles('#script-file', { name: 'upload.sh', mimeType: 'text/x-shellscript', buffer: Buffer.from('#!/bin/bash\necho hello\n') });
     await page.waitForFunction(() => document.querySelector('#script-body').value.includes('echo hello'));
     same(await page.inputValue('#sn'), 'upload.sh', 'the name from the file');
@@ -234,7 +251,7 @@ async function waitForServer() {
     await page.locator('#main tbody tr').first().waitFor();
     same(await page.locator('#main tbody tr', { hasText: 'upload.sh' }).count(), 0, 'the deleted script');
 
-    await open('#/scripts/10-hostname.sh');
+    await open('#/scripts/10-hostname.sh', '10-hostname.sh');
     await page.getByRole('button', { name: 'Delete', exact: true }).click();
     await dialog.getByRole('button', { name: 'Delete 10-hostname.sh' }).click();
     await dialog.getByText('is named by definitions/web/definition.env').waitFor();
@@ -242,7 +259,7 @@ async function waitForServer() {
     console.log('ok: scripts');
 
     // The machine that failed shows its report
-    await open('#/machines/' + API1);
+    await open('#/machines/' + API1, 'api-01');
     await page.getByText('stage 1 could not boot stage 2').waitFor();
     console.log('ok: a failed machine');
   } catch (e) {

@@ -340,8 +340,9 @@ where the machine is and what its next boot does.
 `ec2-install-boot ui --bucket BUCKET` serves a web page and a JSON API for what the commands do. It listens on
 `127.0.0.1:8484` and nowhere else, and uses your AWS credentials for the bucket. There is no login.
 
-A port of `docker run` is not on your loopback address, so the browser cannot reach it there. Take the program out of
-the `cli` image, as shown under The CLI, and run it on your computer.
+The program listens on the loopback address of the container it runs in, and a port that `docker run` publishes does not
+reach that address. The browser on your computer cannot reach it there. Take the program out of the `cli` image, as
+shown under The CLI, and run it on your computer.
 
 ## The CLI
 
@@ -514,7 +515,7 @@ Taskfile, and installs the same images as stage 2, pulled from Docker Hub by the
 machines with the CLI, and compares what `instance show` says about the next boot with what the machine does.
 The fake gives the instance and the operator only the rights listed above.
 
-The GitHub Action does all of these except `ui-demo`, and on `main` it pushes to Docker Hub:
+The GitHub Action runs `build`, `test` (which includes `unit`) and `ui-test`, and on `main` it pushes to Docker Hub:
 
 | Tag | What |
 |---|---|

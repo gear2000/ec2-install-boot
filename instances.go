@@ -233,6 +233,7 @@ func safer(name string, set bool) func(context.Context, *call) error {
 			return fmt.Errorf("the files are written, but nothing was rebooted: %w", err)
 		}
 		var why []string // why nothing is rebooted
+		passable := true // "yes" does not pass a machine that cannot be rebooted
 		noEffect := false
 		for _, m := range machines {
 			if !m.known {
@@ -245,7 +246,7 @@ func safer(name string, set bool) func(context.Context, *call) error {
 				_, sentence := m.next()
 				c.say("%s: %s. Next boot: %s", m.label(), done, sentence)
 				if c.reboot && m.state != "running" {
-					why = append(why, m.label()+" is "+m.state)
+					why, passable = append(why, m.label()+" is "+m.state), false
 				} else if c.reboot && !c.yes && (held[m.id] || name != "hold" && m.hold) {
 					why = append(why, m.label()+" was on hold already, since "+m.files["hold"].UTC().Format(time.RFC3339)+": somebody may be at work on it")
 				}
@@ -261,7 +262,7 @@ func safer(name string, set bool) func(context.Context, *call) error {
 			why = append(why, fmt.Sprintf("it would reboot %d instances", len(machines)))
 		}
 		if why != nil {
-			return refusal{yes: true, msg: fmt.Sprintf("the files are written, but nothing was rebooted: %s.\nTo reboot after a warning: %s --yes", strings.Join(why, "; "), c.typed)}
+			return refusal{yes: passable, msg: fmt.Sprintf("the files are written, but nothing was rebooted: %s.\nTo reboot after a warning: %s --yes", strings.Join(why, "; "), c.typed)}
 		}
 		if err := c.reboot1by1(ctx, machines, func(machine) error { return nil }, done); err != nil {
 			return err

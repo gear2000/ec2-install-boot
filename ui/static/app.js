@@ -101,14 +101,17 @@ function filesOf(m) {
 }
 const problemsOf = m => [].concat(m.PROBLEM || []).filter(Boolean);
 
+// silent: stage 0 left more than 10 minutes ago, and the SSM agent has not answered since.
+const silent = m => m.SSM !== null && Date.now() - Date.parse(m.NOW_SINCE) > 10 * 60 * 1000 && !(Date.parse(m.SSM_LAST_PING) >= Date.parse(m.NOW_SINCE));
+
 function stateOf(m) {
   const files = filesOf(m);
   let s;
   if (m.EC2_STATE !== 'running') s = [m.EC2_STATE === 'gone' ? 'Gone' : 'Stopped', 'off', null];
   else if (m.NOW === 'stage 0 runs') s = [files.install ? 'Installing' : 'Stage 0 runs', 'moving', [20, 4]];
-  else if (m.NOW === 'has not reached stage 0 yet') s = ['Rebooting', 'moving', [9, 12]];
-  else if (m.NOW === 'stage 0 stays') s = files.hold ? ['Holding', 'parked', [20, 4]] : ['Failed', 'needs', [20, 4]];
-  else if (m.NOW === 'left stage 0') s = ['Stage 2', 'up', [31, 12]];
+  else if (m.NOW === 'has not reached stage 0 yet') s = ['Waiting for stage 0', 'moving', [9, 12]];
+  else if (m.NOW === 'stage 0 stays') s = files.hold ? ['Holding', 'parked', [20, 4]] : ['Stays in stage 0', 'needs', [20, 4]];
+  else if (m.NOW === 'left stage 0') s = silent(m) ? ['No answer', 'needs', [31, 12]] : ['Stage 2', 'up', [31, 12]];
   else s = ['No report', 'parked', null];
   if (s[1] !== 'off' && problemsOf(m).length) s[1] = 'needs';
   return { label: s[0], group: s[1], lamp: s[2] };
@@ -151,30 +154,31 @@ function bar(rows) {
 }
 
 /* ---------- the actions on machines ---------- */
-// What the button says that confirms each action, and if the action reboots.
+// What each action says, and what the button says that confirms it. box: the dialog asks first, and has a box
+// to reboot now. reboots: the action is a reboot.
 const VERBS = {
-  install: { title: 'Install', ok: 'Wipe disk 1 and install', reboot: true, danger: true },
-  reboot: { title: 'Reboot', ok: 'Reboot', reboot: true },
-  hold: { title: 'Hold', ok: 'Hold and reboot', reboot: true },
-  local: { title: 'Boot local', ok: 'Boot local and reboot', reboot: true },
-  'clear-hold': { title: 'Clear hold on', ok: 'Clear hold and reboot', reboot: true },
-  'clear-local': { title: 'Clear local on', ok: 'Clear local and reboot', reboot: true },
-  'clear-install': { title: 'Clear install on', ok: 'Clear install', reboot: false },
-  forget: { title: 'Forget', ok: 'Delete the folder', reboot: false, danger: true },
+  install: { title: 'Install', ok: 'Wipe disk 1 and install', box: true, danger: true,
+    text: 'The next boot wipes disk 1 and installs stage 1 and stage 2. What is on disk 1 is lost.' },
+  reboot: { title: 'Reboot', ok: 'Reboot', reboots: true },
+  hold: { title: 'Hold', ok: 'Hold', box: true, text: 'The next boot stays in stage 0, with SSM, and touches no disk.' },
+  local: { title: 'Boot local', ok: 'Boot local', box: true, text: 'The next boots boot stage 2, also with install there.' },
+  'clear-hold': { title: 'Clear hold on', ok: 'Clear hold', box: true, text: 'The next boot goes on as the other files say.' },
+  'clear-local': { title: 'Clear local on', ok: 'Clear local', box: true, text: 'The next boot goes on as the other files say.' },
+  'clear-install': { title: 'Clear install on', ok: 'Clear install' },
+  forget: { title: 'Forget', ok: 'Delete the folder', danger: true },
 };
 
-// act does one action on machines. It asks the API without "yes" first. It resolves when the person
-// and the API are done: {reboot} when the API did it, null when it did not.
-async function act(verb, ids, name) {
+// The button of the second dialog says what the API then does.
+const okText = (verb, reboot) => (verb === 'install' || verb === 'reboot' || !reboot ? VERBS[verb].ok : VERBS[verb].ok + ' and reboot');
+
+// act does one action on machines. A machine that runs can be rebooted at once, and the dialog asks. It asks the API
+// without "yes" first. It resolves when the person and the API are done: null when nothing was sent, else {done, reboot}.
+async function act(verb, ids, name, running = true) {
   const v = VERBS[verb];
   const who = name || (ids.length === 1 ? ids[0] : plural(ids.length, 'machine'));
-  let reboot = v.reboot;
-  if (verb === 'install') {
-    const go = await ask({
-      title: `Install ${who}?`,
-      parts: h('p', {}, 'The next boot wipes disk 1 and installs stage 1 and stage 2. What is on disk 1 is lost.'),
-      ok: v.ok, danger: true, reboot: true,
-    });
+  let reboot = !!v.reboots;
+  if (v.box) {
+    const go = await ask({ title: `${v.title} ${who}?`, parts: h('p', {}, v.text), ok: v.ok, danger: v.danger, reboot: running ? true : undefined });
     if (!go) return null;
     ({ reboot } = go);
   }
@@ -186,15 +190,15 @@ async function send(verb, ids, reboot, yes, who) {
   try {
     const r = await api('POST', 'instances/' + verb, { ids, reboot, yes });
     toast(r.output);
-    return { reboot };
+    return { done: true, reboot };
   } catch (e) {
     if (!(e instanceof ApiError)) throw e;
     if (e.status === 409 && e.needYes && !yes) {
-      const go = await ask({ title: `${v.title} ${who}?`, parts: sentences(e), ok: v.ok, danger: v.danger });
-      return go ? send(verb, ids, reboot, true, who) : null;
+      const go = await ask({ title: `${v.title} ${who}?`, parts: sentences(e), ok: okText(verb, reboot), danger: v.danger });
+      return go ? send(verb, ids, reboot, true, who) : { done: false, reboot: false };
     }
-    await ask({ title: `${v.title} ${who}: not done`, parts: sentences(e) });
-    return null;
+    await ask({ title: `${v.title} ${who}`, parts: sentences(e) });
+    return { done: false, reboot: false };
   }
 }
 
@@ -257,6 +261,17 @@ async function loadCounts() {
     get('scripts', 'scripts', r => r.length),
     get('check', 'check', r => r.FINDINGS.length),
   ]);
+}
+
+// sectionMenu is the list of the sections of a page. A click goes to the section, and does not change the route.
+function sectionMenu(items) {
+  const links = items.map(([id, text]) => h('a', { href: location.hash, onclick: e => {
+    e.preventDefault();
+    $('#' + id).scrollIntoView();
+    links.forEach(l => l.removeAttribute('aria-current'));
+    e.currentTarget.setAttribute('aria-current', 'true');
+  } }, text));
+  return h('nav', { class: 'menu2', 'aria-label': 'Sections of this page' }, h('ul', {}, links.map(a => h('li', {}, a))));
 }
 
 /* ---------- Machines ---------- */
@@ -358,7 +373,7 @@ async function machinesPage(_, params) {
 
 /* ---------- Machine ---------- */
 let watching = null;
-const unsettled = m => m.NOW === 'stage 0 runs' || m.NOW === 'has not reached stage 0 yet';
+const atWork = m => m.NOW === 'stage 0 runs' || m.NOW === 'has not reached stage 0 yet';
 
 function stopWatch() {
   if (watching) clearInterval(watching.timer);
@@ -381,7 +396,7 @@ function startWatch(m) {
       const key = m.NOW + m.NOW_SINCE;
       w.same = key === w.key ? w.same + 1 : 0;
       w.key = key;
-      if (!unsettled(m) && m.SSM_LAST_PING !== w.ping && w.same >= 2) {
+      if (!atWork(m) && m.SSM_LAST_PING !== w.ping && w.same >= 2) {
         stopWatch();
         state = null;
       } else if (Date.now() > w.until) {
@@ -424,17 +439,16 @@ async function machinePage(id) {
   const node = h('div', { id: 'machine' });
   return { title: label(m), crumbs: [['Machines', '#/machines'], [label(m)]], node, after: () => {
     machineTop = node;
-    paintMachine(m, unsettled(m) ? startWatch(m).state : null);
+    paintMachine(m, m.NOW === 'stage 0 runs' ? startWatch(m).state : null);
   } };
 }
 
 async function actThenWatch(verb, m) {
-  const done = await act(verb, [m.INSTANCE_ID], label(m));
-  if (!done) return;
+  const r = await act(verb, [m.INSTANCE_ID], label(m), m.EC2_STATE === 'running');
+  if (!r) return;
   const fresh = await api('GET', 'instances/' + m.INSTANCE_ID);
   read();
-  paintMachine(fresh, null);
-  if (done.reboot || unsettled(fresh)) paintMachine(fresh, startWatch(m).state);
+  paintMachine(fresh, r.done && (r.reboot || fresh.NOW === 'stage 0 runs') ? startWatch(m).state : null);
 }
 
 function paintMachine(m, watchState) {
@@ -503,7 +517,8 @@ function paintMachine(m, watchState) {
       h('p', {}, 'These win over the definition. Leave a field empty to use the value of the definition. Images count at the next install. The file is ', code(own), '.'),
       machineForm),
   ];
-  machineTop.replaceChildren(...[top, sections].flat(Infinity).filter(Boolean));
+  const menu = sectionMenu([['s-now', 'Now'], ['s-next', 'Next boot'], ['s-values', 'Values'], ['s-files', 'Files in S3'], ['s-own', 'Values for this machine']]);
+  machineTop.replaceChildren(...[top, h('div', { class: 'detail' }, menu, h('div', {}, sections))].flat(Infinity).filter(Boolean));
 }
 
 // valuesForm is the form of the values of one machine. It sends the keys that changed, and an empty value removes a key.
@@ -603,11 +618,11 @@ function definitionForm(doc, file, scripts) {
       inherited(k) !== 'not set' ? h('span', { class: 'sub' }, 'Without a choice here: ' + inherited(k)) : null);
   };
   const node = h('div', { class: 'form' },
-    h('section', { class: 'sec' }, h('h2', {}, 'Images'), h('p', {}, 'Saving writes one file and reboots nothing. A machine gets new images at its next install.'),
+    h('section', { class: 'sec', id: 's-images' }, h('h2', {}, 'Images'), h('p', {}, 'Saving writes one file and reboots nothing. A machine gets new images at its next install.'),
       h('div', { class: 'stack' }, image('STAGE1_IMAGE', 'Stage 1 image'), image('STAGE2_IMAGE', 'Stage 2 image'))),
-    h('section', { class: 'sec' }, h('h2', {}, 'Transition'), h('p', {}, 'How stage 1 enters stage 2. A change counts at the next reboot of every machine here.'),
+    h('section', { class: 'sec', id: 's-transition' }, h('h2', {}, 'Transition'), h('p', {}, 'How stage 1 enters stage 2. A change counts at the next reboot of every machine here.'),
       h('fieldset', { class: 'radio' }, h('legend', { class: 'sr' }, 'Transition'), radios)),
-    h('section', { class: 'sec' }, h('h2', {}, 'Scripts'),
+    h('section', { class: 'sec', id: 's-scripts' }, h('h2', {}, 'Scripts'),
       h('p', {}, 'They run as root, in the order of their names. Stage 0 runs the first list in place of its built-in steps. Stage 2 gets the second list at its next install.'),
       h('div', { class: 'stack' }, picker('STAGE0_SCRIPTS', 'Stage 0 scripts'), picker('STAGE2_SCRIPTS', 'Stage 2 scripts'))));
   const keys = () => {
@@ -647,6 +662,7 @@ async function definitionPage(name) {
     h('div', { class: 'head' }, h('div', {}, h('h1', { tabindex: -1 }, name), h('div', { class: 'meta' }, h('span', {}, plural(users.length, 'machine') + ' use it'), code(file)))),
     problemsOf(doc).map(p => note('bad', 'error', h('span', { class: 'lines' }, p))),
     doc.WARNING ? note('warn', 'warn', h('span', { class: 'lines' }, doc.WARNING)) : null,
+    h('div', { class: 'detail' }, sectionMenu([['s-images', 'Images'], ['s-transition', 'Transition'], ['s-scripts', 'Scripts'], ['s-machines', 'Machines that use it'], ['s-delete', 'Delete']]), h('div', {},
     h('form', { onsubmit: e => { e.preventDefault(); save(); } }, form.node,
       h('div', { class: 'save' }, h('span', { class: 'soft' }, 'The file is written over the version that you read.'), h('button', { class: 'btn pri', type: 'submit' }, 'Save the definition')), result),
     h('section', { class: 'sec', id: 's-machines' }, h('h2', {}, 'Machines that use it'),
@@ -656,7 +672,7 @@ async function definitionPage(name) {
           h('td', { 'data-l': 'Pending file' }, filePills(m)))))) : h('p', {}, 'No machine uses this definition.')),
     h('section', { class: 'sec', id: 's-delete' }, h('h2', {}, 'Delete'),
       h('p', {}, users.length ? `${plural(users.length, 'machine uses', 'machines use')} this definition, so it cannot be deleted. Give them another one first.` : 'No machine uses this definition.'),
-      h('div', { class: 'btns' }, h('button', { class: 'btn bad', type: 'button', disabled: users.length > 0, onclick: del }, 'Delete ' + name))));
+      h('div', { class: 'btns' }, h('button', { class: 'btn bad', type: 'button', disabled: users.length > 0, onclick: del }, 'Delete ' + name))))));
   return { title: name, crumbs: [['Definitions', '#/definitions'], [name]], node };
 }
 
@@ -686,16 +702,22 @@ async function newDefinitionPage() {
 }
 
 /* ---------- Scripts ---------- */
+// namedBy shortens the line of scriptUsers: "definitions/web/definition.env (STAGE2_SCRIPTS)" is "web (STAGE2_SCRIPTS)".
+const namedBy = u => u.replace(/^(?:definitions|instances)\/([^/]+)\/definition\.env/, '$1');
+
 async function scriptsPage() {
   const names = await api('GET', 'scripts');
+  const used = await Promise.all(names.map(n => api('GET', 'scripts/' + n)));
   counts.scripts = names.length;
   drawNav();
   const node = h('div', {}, h('div', { class: 'head' }, h('div', {}, h('h1', { tabindex: -1 }, 'Scripts'),
     h('p', {}, 'Scripts in ', code('scripts/'), ' run as root. Stage 0 runs the ones that STAGE0_SCRIPTS names, in place of its built-in steps. Stage 2 gets the ones that STAGE2_SCRIPTS names.')),
   h('div', { class: 'btns' }, link('#/new-script', 'Upload a script', 'btn pri'))),
   names.length ? h('table', { class: 'tbl' }, h('caption', { class: 'sr' }, 'Scripts of the bucket'),
-    h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, 'Script'), h('td'))),
-    h('tbody', {}, names.map(n => h('tr', {}, h('td', {}, link('#/scripts/' + n, n, 'name')), h('td', { class: 'c-act' }, link('#/scripts/' + n, 'Open', 'btn sm')))))) :
+    h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, 'Script'), h('th', { scope: 'col' }, 'Named by'), h('td'))),
+    h('tbody', {}, names.map((n, i) => h('tr', {}, h('td', { 'data-l': 'Script' }, link('#/scripts/' + n, n, 'name')),
+      h('td', { 'data-l': 'Named by' }, used[i].used_by.length ? used[i].used_by.map(u => h('span', { class: 'tag file' }, namedBy(u))).flatMap(t => [t, ' ']) : faint('no file')),
+      h('td', { class: 'c-act' }, link('#/scripts/' + n, 'Open', 'btn sm')))))) :
     h('p', { class: 'none' }, 'There are no scripts yet. Most definitions need none.'));
   return { title: 'Scripts', crumbs: [['Scripts']], node };
 }
